@@ -126,6 +126,114 @@
       font-size: 12px;
       font-weight: 600;
     }
+    .stream-input {
+      width: 100%;
+      background: #0d121c;
+      color: var(--text);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 8px 10px;
+      min-height: 40px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      user-select: text;
+    }
+    .btn-theater {
+      width: 100%;
+      min-height: 46px;
+      border-radius: 10px;
+      border: 1px solid rgba(56,189,248,.65);
+      background: linear-gradient(90deg, #0284c7, #2563eb);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 800;
+      letter-spacing: .2px;
+      cursor: pointer;
+    }
+    .btn-theater:active { opacity: .88; }
+    .theater-err {
+      color: #fca5a5;
+      font-size: 11px;
+      margin-top: 4px;
+      display: none;
+    }
+    .theater-err.show { display: block; }
+    body.theater-active .wrap { display: none; }
+    .theater-layer {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: #000;
+      z-index: 1000;
+      overflow: hidden;
+    }
+    body.theater-active .theater-layer { display: block; }
+    #theaterFrame {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      border: 0;
+      background: #000;
+      pointer-events: none;
+    }
+    #theaterFrame.interactive { pointer-events: auto; }
+    .theater-hud {
+      position: fixed;
+      top: max(8px, env(safe-area-inset-top));
+      right: max(8px, env(safe-area-inset-right));
+      z-index: 1010;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 6px;
+      border-radius: 999px;
+      background: rgba(11, 14, 20, 0.72);
+      border: 1px solid rgba(255,255,255,.16);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+    }
+    .theater-hud.collapsed .hud-body { display: none; }
+    .hud-body {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: nowrap;
+    }
+    .hud-btn {
+      background: rgba(26,33,48,.88);
+      color: var(--text);
+      border: 1px solid rgba(255,255,255,.18);
+      border-radius: 999px;
+      padding: 5px 10px;
+      min-height: 30px;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .hud-btn.warn {
+      background: rgba(245,158,11,.92);
+      color: #1f1300;
+      border-color: #fde68a;
+    }
+    .hud-btn.danger {
+      background: rgba(239,68,68,.88);
+      color: #fff;
+      border-color: rgba(252,165,165,.6);
+    }
+    .hud-dot-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      border: 1px solid rgba(255,255,255,.22);
+      background: rgba(26,33,48,.9);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+    }
     body.mouse-active .card { border-color: rgba(245,158,11,.45); }
     .dot {
       width: 8px;
@@ -383,6 +491,22 @@
     </div>
 
     <div class="card">
+      <div class="mono" style="margin-bottom:5px">VDO.Ninja Stream ID / URL (Single-Phone Theater)</div>
+      <div style="display:flex;flex-direction:column;gap:6px">
+        <input id="streamInput" class="stream-input" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="cth: rfplay99 atau https://vdo.ninja/?view=..." aria-label="VDO.Ninja Stream ID atau URL" />
+        <div class="row" style="gap:6px">
+          <select id="streamPreset" class="profile-select" aria-label="Preset Kualitas Video">
+            <option value="5000">Low Latency (5 Mbps, H.264)</option>
+            <option value="2500">Balanced / Hemat Kuota (2.5 Mbps)</option>
+          </select>
+          <button id="btnSaveStream" class="btn-sm" type="button">Simpan</button>
+        </div>
+        <button id="btnTheater" class="btn-theater" type="button">Fullscreen Theater</button>
+        <div id="theaterErr" class="theater-err"></div>
+      </div>
+    </div>
+
+    <div class="card">
       <div class="sticks">
         <div class="stick-box">
           <div class="pad"><div id="knobL" class="knob"></div></div>
@@ -455,6 +579,23 @@
     </details>
   </div>
 
+  <div id="theaterLayer" class="theater-layer">
+    <iframe id="theaterFrame" allow="autoplay; fullscreen; encrypted-media" tabindex="-1" title="VDO.Ninja Video Stream"></iframe>
+    <div id="theaterHud" class="theater-hud">
+      <button id="hudCollapse" class="hud-dot-btn" type="button" title="Ciutkan/Buka HUD" aria-label="Toggle HUD">
+        <span id="hudWsDot" class="dot"></span>
+      </button>
+      <div class="hud-body">
+        <span id="hudDaemonBadge" class="badge bad" style="display:none">DMN</span>
+        <span id="hudModeBadge" class="badge">GAME</span>
+        <button id="hudCopyPos" class="hud-btn warn" type="button" style="display:none">[640,360] Salin</button>
+        <button id="hudAudio" class="hud-btn" type="button">Tap Video / Suara</button>
+        <button id="hudReset" class="hud-btn" type="button">Reset</button>
+        <button id="hudExit" class="hud-btn danger" type="button">Keluar</button>
+      </div>
+    </div>
+  </div>
+
   <script>
     (() => {
       const STORAGE_KEY = "gp_bridge_settings_v5";
@@ -513,6 +654,23 @@
       const btnReset = document.getElementById("btnReset");
       const btnReconnect = document.getElementById("btnReconnect");
 
+      const streamInput = document.getElementById("streamInput");
+      const streamPreset = document.getElementById("streamPreset");
+      const btnSaveStream = document.getElementById("btnSaveStream");
+      const btnTheater = document.getElementById("btnTheater");
+      const theaterErr = document.getElementById("theaterErr");
+      const theaterLayer = document.getElementById("theaterLayer");
+      const theaterFrame = document.getElementById("theaterFrame");
+      const theaterHud = document.getElementById("theaterHud");
+      const hudCollapse = document.getElementById("hudCollapse");
+      const hudWsDot = document.getElementById("hudWsDot");
+      const hudDaemonBadge = document.getElementById("hudDaemonBadge");
+      const hudModeBadge = document.getElementById("hudModeBadge");
+      const hudCopyPos = document.getElementById("hudCopyPos");
+      const hudAudio = document.getElementById("hudAudio");
+      const hudReset = document.getElementById("hudReset");
+      const hudExit = document.getElementById("hudExit");
+
       const dzSlider = document.getElementById("dzSlider");
       const dzVal = document.getElementById("dzVal");
       const camXSlider = document.getElementById("camXSlider");
@@ -541,6 +699,10 @@
       let modButton = 6;
       let modThreshold = 0.35;
       let isMouseMode = false;
+      let theaterActive = false;
+      let enteredFullscreen = false;
+      let videoInteractive = false;
+      let wakeLockSentinel = null;
       let lastBasePos = [640, 360];
       let copyTimer = null;
       let btnEls = {};
@@ -550,17 +712,20 @@
         lastBasePos = [bx, by];
         if (!copyTimer) {
           btnCopyPos.textContent = `Salin [${bx}, ${by}]`;
+          hudCopyPos.textContent = `[${bx},${by}] Salin`;
         }
       }
 
-      btnCopyPos.addEventListener("click", () => {
+      function copyCurrentPos() {
         const text = `[${lastBasePos[0]}, ${lastBasePos[1]}]`;
         const showDone = () => {
           btnCopyPos.textContent = `Tersalin ${text}`;
+          hudCopyPos.textContent = `OK ${text}`;
           if (copyTimer) clearTimeout(copyTimer);
           copyTimer = setTimeout(() => {
             copyTimer = null;
             btnCopyPos.textContent = `Salin [${lastBasePos[0]}, ${lastBasePos[1]}]`;
+            hudCopyPos.textContent = `[${lastBasePos[0]},${lastBasePos[1]}] Salin`;
           }, 1200);
         };
         if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
@@ -574,6 +739,172 @@
           ta.select();
           try { document.execCommand("copy"); showDone(); } catch {}
           document.body.removeChild(ta);
+        }
+      }
+
+      btnCopyPos.addEventListener("click", copyCurrentPos);
+      hudCopyPos.addEventListener("click", copyCurrentPos);
+
+      function showTheaterError(msg) {
+        if (!msg) {
+          theaterErr.textContent = "";
+          theaterErr.classList.remove("show");
+        } else {
+          theaterErr.textContent = msg;
+          theaterErr.classList.add("show");
+        }
+      }
+
+      function buildVdoUrl(rawInput, bitrate) {
+        const val = String(rawInput || "").trim();
+        if (!val) throw new Error("Isi Stream ID atau URL VDO.Ninja dulu.");
+        if (val.startsWith("https://") || val.startsWith("http://")) {
+          let parsed;
+          try { parsed = new URL(val); } catch { throw new Error("URL VDO.Ninja tidak valid."); }
+          const host = parsed.hostname.toLowerCase();
+          if (parsed.protocol !== "https:" || (host !== "vdo.ninja" && host !== "www.vdo.ninja")) {
+            throw new Error("URL kustom hanya boleh https://vdo.ninja/...");
+          }
+          return val;
+        }
+        if (!/^[A-Za-z0-9._-]+$/.test(val)) {
+          throw new Error("Stream ID hanya boleh huruf, angka, '_', '-', atau '.'");
+        }
+        return `https://vdo.ninja/?view=${encodeURIComponent(val)}&videobitrate=${encodeURIComponent(bitrate)}&codec=h264&buffer=0&scale=100&cleanoutput&transparent&nocursor`;
+      }
+
+      function saveStreamIdToServer(rawVal) {
+        if (!token) return Promise.resolve();
+        const val = String(rawVal || "").trim();
+        return fetch(`/settings/stream?token=${encodeURIComponent(token)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ stream_id: val }),
+        })
+          .then(async (r) => {
+            const d = await r.json().catch(() => null);
+            if (!r.ok) {
+              showTheaterError((d && d.error) || "Gagal menyimpan Stream ID.");
+              return false;
+            }
+            showTheaterError("");
+            return true;
+          })
+          .catch(() => false);
+      }
+
+      btnSaveStream.addEventListener("click", () => {
+        saveStreamIdToServer(streamInput.value).then((ok) => {
+          if (ok) {
+            const prev = btnSaveStream.textContent;
+            btnSaveStream.textContent = "Tersimpan";
+            setTimeout(() => { btnSaveStream.textContent = prev; }, 1200);
+          }
+        });
+      });
+
+      function setVideoInteractive(interactive) {
+        videoInteractive = !!interactive;
+        theaterFrame.classList.toggle("interactive", videoInteractive);
+        hudAudio.textContent = videoInteractive ? "Kunci Fokus" : "Tap Video / Suara";
+        hudAudio.classList.toggle("warn", videoInteractive);
+        if (!videoInteractive) {
+          try { window.focus(); } catch {}
+        }
+      }
+
+      async function requestWakeLock() {
+        try {
+          if ("wakeLock" in navigator && !wakeLockSentinel) {
+            wakeLockSentinel = await navigator.wakeLock.request("screen");
+            wakeLockSentinel.addEventListener("release", () => { wakeLockSentinel = null; });
+          }
+        } catch {
+          // ignore unsupported / blocked wake lock
+        }
+      }
+
+      function releaseWakeLock() {
+        try {
+          if (wakeLockSentinel) {
+            wakeLockSentinel.release().catch(() => {});
+            wakeLockSentinel = null;
+          }
+        } catch {
+          wakeLockSentinel = null;
+        }
+      }
+
+      function syncTheaterModeHud() {
+        hudModeBadge.textContent = isMouseMode ? "MOUSE" : "GAME";
+        hudModeBadge.classList.toggle("mod", isMouseMode);
+        hudCopyPos.style.display = isMouseMode ? "inline-block" : "none";
+      }
+
+      async function enterTheater() {
+        let url;
+        try {
+          url = buildVdoUrl(streamInput.value, streamPreset.value);
+        } catch (err) {
+          showTheaterError(err.message);
+          return;
+        }
+        showTheaterError("");
+        saveStreamIdToServer(streamInput.value);
+
+        theaterActive = true;
+        enteredFullscreen = false;
+        setVideoInteractive(false);
+        theaterHud.classList.remove("collapsed");
+        document.body.classList.add("theater-active");
+        theaterFrame.src = url;
+        syncTheaterModeHud();
+
+        try {
+          const el = document.documentElement;
+          if (el.requestFullscreen) {
+            await el.requestFullscreen();
+            enteredFullscreen = true;
+          }
+        } catch {}
+        try {
+          if (screen.orientation && screen.orientation.lock) {
+            await screen.orientation.lock("landscape");
+          }
+        } catch {}
+        requestWakeLock();
+        try { window.focus(); } catch {}
+      }
+
+      function exitTheater() {
+        if (!theaterActive) return;
+        theaterActive = false;
+        enteredFullscreen = false;
+        document.body.classList.remove("theater-active");
+        setVideoInteractive(false);
+        theaterFrame.src = ""; // stop video download immediately
+        releaseWakeLock();
+        try {
+          if (screen.orientation && screen.orientation.unlock) {
+            screen.orientation.unlock();
+          }
+        } catch {}
+        try {
+          if (document.fullscreenElement && document.exitFullscreen) {
+            document.exitFullscreen().catch(() => {});
+          }
+        } catch {}
+        try { window.focus(); } catch {}
+      }
+
+      btnTheater.addEventListener("click", enterTheater);
+      hudExit.addEventListener("click", exitTheater);
+      hudReset.addEventListener("click", sendReset);
+      hudAudio.addEventListener("click", () => setVideoInteractive(!videoInteractive));
+      hudCollapse.addEventListener("click", () => theaterHud.classList.toggle("collapsed"));
+      document.addEventListener("fullscreenchange", () => {
+        if (theaterActive && enteredFullscreen && !document.fullscreenElement) {
+          exitTheater();
         }
       });
 
@@ -593,6 +924,9 @@
             buildButtonsFromMapping(m);
             if (m.settings) {
               applySettingsUI(m.settings);
+              if (typeof m.settings.stream_id === "string" && !streamInput.value) {
+                streamInput.value = m.settings.stream_id;
+              }
               saveLocalSettings();
             }
           })
@@ -646,6 +980,7 @@
         isMouseMode = !!enabled;
         mouseBanner.classList.toggle("show", isMouseMode);
         document.body.classList.toggle("mouse-active", isMouseMode);
+        syncTheaterModeHud();
         focusHint.textContent = isMouseMode
           ? "MOUSE MODE: Stick = Kursor • A = Klik/Drag • B = Close X"
           : "Fokus aktif — L-Stick Native • R-Stick Kurva & Multi-Touch";
@@ -903,7 +1238,9 @@
       });
 
       function setWsStatus(state, text) {
-        wsDot.className = "dot" + (state === "ok" ? " ok" : state === "warn" ? " warn" : "");
+        const cls = "dot" + (state === "ok" ? " ok" : state === "warn" ? " warn" : "");
+        wsDot.className = cls;
+        hudWsDot.className = cls;
         wsLabel.textContent = text;
       }
 
@@ -952,8 +1289,10 @@
             setMouseModeUI(false);
           } else if (msg === "DAEMON ok") {
             daemonBadge.style.display = "none";
+            hudDaemonBadge.style.display = "none";
           } else if (msg === "DAEMON dead") {
             daemonBadge.style.display = "inline-block";
+            hudDaemonBadge.style.display = "inline-block";
           } else if (msg.startsWith("PROFILE ")) {
             const name = msg.slice(8).trim();
             if (name) {
@@ -1027,7 +1366,11 @@
       });
       window.addEventListener("pagehide", sendReset);
       document.addEventListener("visibilitychange", () => {
-        if (document.hidden) sendReset();
+        if (document.hidden) {
+          sendReset();
+        } else if (theaterActive) {
+          requestWakeLock();
+        }
       });
 
       const lastUi = {
@@ -1071,27 +1414,30 @@
           const lt = ltRaw < deadzone ? 0 : Math.min(1, ltRaw);
           const rt = rtRaw < deadzone ? 0 : Math.min(1, rtRaw);
 
-          const lxStr = lx.toFixed(2);
-          const lyStr = ly.toFixed(2);
-          const rxStr = rx.toFixed(2);
-          const ryStr = ry.toFixed(2);
-          const ltStr = lt.toFixed(2);
-          const rtStr = rt.toFixed(2);
-          const klStr = `translate(calc(-50% + ${(lx * 18).toFixed(1)}px), calc(-50% + ${(ly * 18).toFixed(1)}px))`;
-          const krStr = `translate(calc(-50% + ${(rx * 18).toFixed(1)}px), calc(-50% + ${(ry * 18).toFixed(1)}px))`;
-          const blStr = `scaleX(${lt.toFixed(3)})`;
-          const brStr = `scaleX(${rt.toFixed(3)})`;
+          // Skip ALL heavy visualizer DOM writes while Fullscreen Theater Mode is active (locked 60fps!)
+          if (!theaterActive) {
+            const lxStr = lx.toFixed(2);
+            const lyStr = ly.toFixed(2);
+            const rxStr = rx.toFixed(2);
+            const ryStr = ry.toFixed(2);
+            const ltStr = lt.toFixed(2);
+            const rtStr = rt.toFixed(2);
+            const klStr = `translate(calc(-50% + ${(lx * 18).toFixed(1)}px), calc(-50% + ${(ly * 18).toFixed(1)}px))`;
+            const krStr = `translate(calc(-50% + ${(rx * 18).toFixed(1)}px), calc(-50% + ${(ry * 18).toFixed(1)}px))`;
+            const blStr = `scaleX(${lt.toFixed(3)})`;
+            const brStr = `scaleX(${rt.toFixed(3)})`;
 
-          if (klStr !== lastUi.kl) { lastUi.kl = klStr; knobL.style.transform = klStr; }
-          if (krStr !== lastUi.kr) { lastUi.kr = krStr; knobR.style.transform = krStr; }
-          if (lxStr !== lastUi.lx) { lastUi.lx = lxStr; elLx.textContent = lxStr; }
-          if (lyStr !== lastUi.ly) { lastUi.ly = lyStr; elLy.textContent = lyStr; }
-          if (rxStr !== lastUi.rx) { lastUi.rx = rxStr; elRx.textContent = rxStr; }
-          if (ryStr !== lastUi.ry) { lastUi.ry = ryStr; elRy.textContent = ryStr; }
-          if (ltStr !== lastUi.lt) { lastUi.lt = ltStr; elLt.textContent = ltStr; }
-          if (rtStr !== lastUi.rt && elRt) { lastUi.rt = rtStr; elRt.textContent = rtStr; }
-          if (blStr !== lastUi.bl) { lastUi.bl = blStr; ltBar.style.transform = blStr; }
-          if (brStr !== lastUi.br) { lastUi.br = brStr; rtBar.style.transform = brStr; }
+            if (klStr !== lastUi.kl) { lastUi.kl = klStr; knobL.style.transform = klStr; }
+            if (krStr !== lastUi.kr) { lastUi.kr = krStr; knobR.style.transform = krStr; }
+            if (lxStr !== lastUi.lx) { lastUi.lx = lxStr; elLx.textContent = lxStr; }
+            if (lyStr !== lastUi.ly) { lastUi.ly = lyStr; elLy.textContent = lyStr; }
+            if (rxStr !== lastUi.rx) { lastUi.rx = rxStr; elRx.textContent = rxStr; }
+            if (ryStr !== lastUi.ry) { lastUi.ry = ryStr; elRy.textContent = ryStr; }
+            if (ltStr !== lastUi.lt) { lastUi.lt = ltStr; elLt.textContent = ltStr; }
+            if (rtStr !== lastUi.rt && elRt) { lastUi.rt = rtStr; elRt.textContent = rtStr; }
+            if (blStr !== lastUi.bl) { lastUi.bl = blStr; ltBar.style.transform = blStr; }
+            if (brStr !== lastUi.br) { lastUi.br = brStr; rtBar.style.transform = brStr; }
+          }
 
           const out = [];
           const nowMs = performance.now();
@@ -1110,18 +1456,20 @@
             const pressed = btn && (btn.pressed || triggerDown) ? 1 : 0;
             if (pressed !== (prevButtons[idx] || 0)) {
               prevButtons[idx] = pressed;
-              if (btnEls[idx]) btnEls[idx].classList.toggle("on", pressed === 1);
+              if (!theaterActive && btnEls[idx]) btnEls[idx].classList.toggle("on", pressed === 1);
               out.push(`B ${idx} ${pressed}`);
               if (pressed === 1) {
                 playHaptic(gp, idx);
               }
             }
           }
-          const modNow = prevButtons[modButton] === 1;
-          if (modNow !== lastUi.mod) {
-            lastUi.mod = modNow;
-            modBadge.style.display = modNow ? "inline-block" : "none";
-            document.body.classList.toggle("l2-active", modNow);
+          if (!theaterActive) {
+            const modNow = prevButtons[modButton] === 1;
+            if (modNow !== lastUi.mod) {
+              lastUi.mod = modNow;
+              modBadge.style.display = modNow ? "inline-block" : "none";
+              document.body.classList.toggle("l2-active", modNow);
+            }
           }
 
           if (out.length > 0) {

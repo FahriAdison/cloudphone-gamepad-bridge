@@ -47,6 +47,14 @@ GP_MAPPING=/path/to/custom-mapping.json ./start.sh
 
 If an invalid profile name is supplied, `start.sh` / `server.py` exits with a clear error listing all available profiles under `profiles/`.
 
+## Fullscreen Theater Mode (Single-Phone Setup with VDO.Ninja)
+
+Play **100% fullscreen in one Chrome tab** without split-screen while keeping gamepad focus locked and the screen awake:
+
+1. **On Android / cloud phone:** Open the [VDO.Ninja](https://vdo.ninja/) app → select **SCREEN** → enable **Capture System Audio** (Android 10+) and set your stream quality/FPS (e.g., `720p 60fps`). Copy the Stream ID (e.g., `rfplay99`) or full viewer URL.
+2. **In `index.html`:** Enter the Stream ID (or full `https://vdo.ninja/...` URL) once and choose a preset (`Low Latency 5 Mbps, H.264` or `Balanced 2.5 Mbps`). It is persisted server-side in `settings.json` (git-ignored) so it survives Cloudflare Quick Tunnel URL changes.
+3. **Click `Fullscreen Theater`:** Enters fullscreen landscape with Screen Wake Lock and keeps the iframe `pointer-events: none` so gamepad polling stays locked at 60Hz (heavy controller visualizer DOM updates are paused). Use the collapsible floating HUD pill to tap **Tap Video / Suara** (temporarily unlocks video interaction to unmute audio), **Kunci Fokus**, **Reset**, **Salin** (in Mouse Mode), or **Keluar** (stops the stream immediately to save data).
+
 ## Key Features (v5 / Daemon v7)
 
 - **Virtual Mouse Mode (`L2 + R3`)**:
@@ -137,6 +145,7 @@ adb shell am start-foreground-service -n com.gpbridge.cursor/.CursorService
 - `GET /mapping.json` — active scaled profile + persisted `settings`
 - `GET /profiles?token=<PIN>` — list valid profiles under `profiles/`
 - `POST /switch-profile?token=<PIN>` — body `{"profile": "<name>"}` to live-switch profile
+- `POST /settings/stream?token=<PIN>` — body `{"stream_id": "..."}` to persist VDO.Ninja Stream ID or `https://vdo.ninja/...` URL in `settings.json`
 
 ## WebSocket Protocol (`/ws?token=<PIN>`)
 

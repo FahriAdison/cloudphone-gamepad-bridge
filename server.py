@@ -13,6 +13,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlparse
 
 from aiohttp import WSMsgType, web
 
@@ -144,8 +145,30 @@ def default_camera_cfg(width: float, height: float) -> dict:
     }
 
 
+def sanitize_stream_id(raw: object) -> str:
+    if not isinstance(raw, str):
+        raise ValueError("stream_id harus berupa string")
+    value = raw.strip()
+    if not value:
+        return ""
+    if len(value) > 256:
+        raise ValueError("stream_id maksimal 256 karakter")
+    if any(ch in value for ch in ('<', '>', '"', "'", '`', '\r', '\n', '\t', ' ')):
+        raise ValueError("stream_id mengandung karakter tidak aman")
+    if value.startswith("http://") or value.startswith("https://"):
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme != "https" or host not in ("vdo.ninja", "www.vdo.ninja"):
+            raise ValueError("URL kustom hanya boleh https://vdo.ninja/...")
+        return value
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", value):
+        raise ValueError("Stream ID hanya boleh berisi huruf, angka, '_', '-', atau '.'")
+    return value
+
+
 def load_settings(mapping: dict) -> dict:
-    defaults = {key: spec[4] for key, spec in SETTINGS_SPEC.items()}
+    defaults: dict = {key: spec[4] for key, spec in SETTINGS_SPEC.items()}
+    defaults["stream_id"] = ""
     hold_def = mapping.get("hold_drag", {}).get("default_sensitivity")
     if isinstance(hold_def, (int, float)):
         _, lo, hi, decimals, _ = SETTINGS_SPEC["eye_drag_sensitivity"]
@@ -160,6 +183,11 @@ def load_settings(mapping: dict) -> dict:
                     defaults[key] = round(clamp(float(data[key]), lo, hi), decimals)
                 elif key == "cam_sens_x" and "cam_sensitivity" in data:
                     defaults[key] = round(clamp(float(data["cam_sensitivity"]), lo, hi), decimals)
+            if "stream_id" in data:
+                try:
+                    defaults["stream_id"] = sanitize_stream_id(data["stream_id"])
+                except ValueError:
+                    defaults["stream_id"] = ""
     except Exception as exc:
         log(f"WARN: gagal baca settings.json ({exc}), pakai default")
     return defaults
@@ -336,6 +364,7 @@ class DaemonManager:
         self.cam_curve = float(loaded["cam_curve"])
         self.eye_drag_sensitivity = float(loaded["eye_drag_sensitivity"])
         self.mouse_speed = float(loaded["mouse_speed"])
+        self.stream_id = str(loaded.get("stream_id", ""))
         self._save_task: asyncio.Task | None = None
 
         self.proc: asyncio.subprocess.Process | None = None
@@ -406,6 +435,7 @@ class DaemonManager:
             "cam_curve": round(self.cam_curve, 2),
             "eye_drag_sensitivity": round(self.eye_drag_sensitivity, 1),
             "mouse_speed": round(self.mouse_speed, 1),
+            "stream_id": self.stream_id,
         }
 
     def _notify_mode(self) -> None:
@@ -1048,6 +1078,9 @@ async def _safe_ws_send(ws: web.WebSocketResponse, text: str) -> None:
 
 async def handle_healthz(request: web.Request) -> web.Response:
     state: BridgeState = request.app["state"]
+    numeric_settings = {
+        k: v for k, v in state.daemon.current_settings().items() if k != "stream_id"
+    }
     return web.json_response({
         "ok": True,
         "mode": APP_VERSION,
@@ -1056,7 +1089,7 @@ async def handle_healthz(request: web.Request) -> web.Response:
         "daemon": state.daemon.alive,
         "ws_connected": state.active_ws is not None and not state.active_ws.closed,
         "resolution": state.daemon.mapping.get("resolution", [1280, 720]),
-        **state.daemon.current_settings(),
+        **numeric_settings,
     })
 
 
@@ -1129,6 +1162,28 @@ async def handle_switch_profile(request: web.Request) -> web.Response:
         "game": scaled.get("game", prof_name),
         "resolution": scaled.get("resolution", [1280, 720]),
     }, headers={"Cache-Control": "no-store"})
+
+
+async def handle_save_stream(request: web.Request) -> web.Response:
+    if not is_authorized(request):
+        return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Body JSON tidak valid"}, status=400)
+    if not isinstance(body, dict) or "stream_id" not in body:
+        return web.json_response({"ok": False, "error": "Field 'stream_id' wajib diisi"}, status=400)
+    try:
+        clean = sanitize_stream_id(body["stream_id"])
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    state: BridgeState = request.app["state"]
+    state.daemon.stream_id = clean
+    state.daemon._schedule_save_settings()
+    if DEBUG_KEYS:
+        log(f"SETTING stream_id={'(set)' if clean else '(empty)'}")
+    return web.json_response({"ok": True, "stream_id": clean}, headers={"Cache-Control": "no-store"})
 
 
 async def handle_ws(request: web.Request) -> web.StreamResponse:
@@ -1229,6 +1284,7 @@ def main() -> int:
     app.router.add_get("/healthz", handle_healthz)
     app.router.add_get("/profiles", handle_profiles)
     app.router.add_post("/switch-profile", handle_switch_profile)
+    app.router.add_post("/settings/stream", handle_save_stream)
     app.router.add_get("/ws", handle_ws)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
