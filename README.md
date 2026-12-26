@@ -1,8 +1,10 @@
-# Gamepad Bridge — Hybrid v5 (Console-Grade)
+# Cloudphone Gamepad Bridge
 
-Low-latency bridge to forward Bluetooth gamepad input from any mobile browser (HTML5 Gamepad API) to Android games running on a cloud phone / emulator **without root or UHID**.
+A **universal, non-root Bluetooth gamepad bridge** for Android devices and cloud phones. Forward any Bluetooth controller from a mobile browser (HTML5 Gamepad API) to landscape Android games—including **Action RPGs, Open-World games, MMOs, and action titles**—using Hybrid **Native Joystick + Multi-Touch + Virtual Mouse Overlay** with zero root and zero UHID setup.
 
-Built and tuned for **Silver Palace** (`1280x720` baseline, auto-scaled to 720p / 1080p / 2K).
+> [!NOTE]
+> **Status: Experimental / Work in Progress**
+> This project is under active development and may not behave identically across every Android device, cloud-phone vendor, or game yet. Expect ongoing refinements and updates—feedback, bug reports, issues, and pull requests (especially new game profiles!) are very welcome.
 
 ## Architecture
 
@@ -10,7 +12,7 @@ Built and tuned for **Silver Palace** (`1280x720` baseline, auto-scaled to 720p 
 Bluetooth Gamepad
   └─> Chrome HP (index.html, HTML5 Gamepad API @ 60Hz + Haptics)
         └─> WSS via Cloudflare Quick Tunnel (6-char alphanumeric PIN)
-              └─> server.py (aiohttp, auto-scale, Mouse Mode, X/Y curve, settings.json)
+              └─> server.py (aiohttp, profiles/, auto-scale, Mouse Mode, X/Y curve, settings.json)
                     └─> adb shell app_process64 GamepadDaemon (gp_daemon.dex v=7)
                           ├─> Left Stick: native MotionEvent (SOURCE_JOYSTICK)
                           ├─> Right Stick Camera + Buttons + Combos + Macros:
@@ -20,6 +22,31 @@ Bluetooth Gamepad
                                   └─> CursorOverlay APK (WindowManager arrow overlay)
 ```
 
+## Built-in Game Profiles
+
+| Profile | Game / Genre | Status | Details |
+|---|---|---|---|
+| `silver-palace` *(default)* | Silver Palace — Action RPG / Open-World | Ready | [profiles/silver-palace/README.md](profiles/silver-palace/README.md) |
+| `template` | Generic Action RPG / Open-World | Starter Template | [profiles/template/mapping.json](profiles/template/mapping.json) |
+
+All profile coordinates are defined against a baseline landscape resolution (`1280x720`) and automatically scaled to the connected device's `wm size` (720p, 1080p, 2K, etc.).
+
+## Selecting a Profile
+
+```bash
+# Default (silver-palace)
+./start.sh
+
+# Pick a built-in profile
+GP_PROFILE=silver-palace ./start.sh
+GP_PROFILE=template ./start.sh
+
+# Or override with any custom mapping JSON file (highest priority)
+GP_MAPPING=/path/to/custom-mapping.json ./start.sh
+```
+
+If an invalid profile name is supplied, `start.sh` / `server.py` exits with a clear error listing all available profiles under `profiles/`.
+
 ## Key Features (v5 / Daemon v7)
 
 - **Virtual Mouse Mode (`L2 + R3`)**:
@@ -27,23 +54,22 @@ Bluetooth Gamepad
   - Moves a visible classic white/black arrow overlay (`cursor-overlay/`, `TYPE_APPLICATION_OVERLAY` via `WindowManager`) that never steals focus or intercepts touches (`FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE`).
   - `GamepadDaemon` injects `ACTION_HOVER_MOVE` (`SOURCE_MOUSE`, `TOOL_TYPE_MOUSE`, auto-detected `Mouse` `InputDevice`) via `MH <x> <y>` and simultaneously forwards UDP `M <x> <y>` to `127.0.0.1:18766`. On exit (`L2 + R3`, `reset_all`, or shutdown), `MOFF` sends UDP `H` to hide the arrow cleanly.
   - Left or Right Stick moves the cursor at 60Hz within `0..res_w × 0..res_h`.
-  - `A` clicks / holds / drags via touchscreen events at the cursor position (ideal for menus, rewards, dialogs, and map panning).
-  - `B` taps the Close/`X` button (`START` coordinate in `mapping.json`).
+  - `A` clicks / holds / drags via touchscreen events at the cursor position; `B` taps the Close/`X` button (`START` coordinate in the active profile).
   - `server.py` best-effort auto-starts `com.gpbridge.cursor/.CursorService` on startup (non-fatal if the APK is not installed).
 - **Console Camera Response Curve + Split X/Y Sensitivity**:
   - Non-linear formula: `copysign(abs(v) ** cam_curve, v)` (default `cam_curve = 1.6`).
   - Separate defaults: `cam_sens_x = 22.0`, `cam_sens_y = 13.0` (~60% vertical stability), `mouse_speed = 14.0`.
-- **Smooth Eye Hold-to-Drag (`X`)**:
-  - Left stick stays pure native movement even while holding `X`; only right stick moves the eye pointer incrementally (configurable radius & speed).
+- **Smooth Hold-to-Drag (Optional)**:
+  - Left stick stays pure native movement while holding the configured button (e.g., `X` for Silver Palace's Eye/Werewolf reticle); only right stick drags incrementally within a configurable radius and speed.
 - **Local Haptic Feedback (`index.html`)**:
   - Uses `gp.vibrationActuator.playEffect("dual-rumble", ...)` with a toggle button (default ON) for Parry (`L1`: 35ms), Execute (`B`: 75ms), and Ultimate (`R1`: 90ms).
 - **Auto-Detection & Auto-Scaling**:
-  - `GamepadDaemon` scans `InputDevice.getDeviceIds()` for the first `SOURCE_GAMEPAD`/`SOURCE_JOYSTICK` device (fallback `3`, override via `GP_DEVICE_ID`).
-  - `server.py` reads `adb shell wm size` and scales all `mapping.json` coordinates from baseline `resolution` to landscape `720p` / `1080p` / `2K`.
+  - `GamepadDaemon` scans `InputDevice.getDeviceIds()` for the first `SOURCE_GAMEPAD`/`SOURCE_JOYSTICK` and `SOURCE_MOUSE` devices (override gamepad ID via `GP_DEVICE_ID`).
+  - `server.py` reads `adb shell wm size` and scales all profile coordinates from baseline `resolution` to landscape `720p` / `1080p` / `2K`.
 - **Persistent Settings**:
   - Slider values (`deadzone`, `cam_sens_x`, `cam_sens_y`, `cam_curve`, `eye_drag_sensitivity`, `mouse_speed`) persist debounced in `settings.json` and sync via `/mapping.json["settings"]` across Cloudflare URL changes.
 
-## Setup & Compile `GamepadDaemon.java`
+## Setup & Compile
 
 ```bash
 uv venv .venv
@@ -73,9 +99,27 @@ adb shell am start-foreground-service -n com.gpbridge.cursor/.CursorService
 
 `server.py` automatically runs `am start-foreground-service` (with `am startservice` fallback) on startup if the APK is installed.
 
+## Adding a New Game Profile
+
+1. Copy the starter template:
+   ```bash
+   cp -r profiles/template profiles/my-game
+   ```
+2. Capture a landscape screenshot of your game's HUD (`adb exec-out screencap -p > hud.png`) and measure button center coordinates `(x, y)` relative to the screenshot dimensions.
+3. Update `profiles/my-game/mapping.json`:
+   - Set `"profile"`, `"game"`, `"genre"`, and `"resolution": [width, height]`.
+   - Adjust `"camera"` (open space on the right half that does not overlap HUD buttons), `"buttons"`, optional `"hold_drag"`, and optional `"combos"`.
+4. Test live:
+   ```bash
+   GP_PROFILE=my-game ./start.sh
+   ```
+5. Optionally add `profiles/my-game/README.md` documenting your layout and submit a Pull Request!
+
 ### Optional Environment Variables
 | Variable | Default | Purpose |
 |---|---|---|
+| `GP_PROFILE` | `silver-palace` | Built-in profile folder under `profiles/` |
+| `GP_MAPPING` | *(unset)* | Custom `mapping.json` path (overrides `GP_PROFILE`) |
 | `GP_PIN` | random 6-char `[A-Z0-9]` | Custom WebSocket auth token |
 | `GP_PORT` | `8765` | Local HTTP/WS port |
 | `ADB_SERIAL` | first `device` in `adb devices` | Select specific ADB target |
@@ -86,10 +130,10 @@ adb shell am start-foreground-service -n com.gpbridge.cursor/.CursorService
 
 - Client → Server:
   - `A <lx> <ly> <rx> <ry> <lt> <rt> <hx> <hy>` — stick & trigger axes
-  - `B <btn_idx> <0|1>` — button press/release (`mapping.json`)
+  - `B <btn_idx> <0|1>` — button press/release (mapped via active profile)
   - `D <val>` — deadzone (`0.0–0.30`)
   - `SX <val>` / `SY <val>` / `SC <val>` — camera sens X / Y / response curve (`1.0–2.5`)
-  - `E <val>` — eye hold-drag sensitivity (`1.0–25.0`)
+  - `E <val>` — hold-drag sensitivity (`1.0–25.0`)
   - `MS <val>` — virtual mouse cursor speed (`2.0–40.0`)
   - `R` — reset sticks and release all active touch pointers
 - Server → Client:

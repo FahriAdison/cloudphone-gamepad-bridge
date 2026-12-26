@@ -17,11 +17,12 @@ from typing import Callable
 from aiohttp import WSMsgType, web
 
 BASE_DIR = Path(__file__).resolve().parent
+PROFILES_DIR = BASE_DIR / "profiles"
 DEX_LOCAL = BASE_DIR / "gp_daemon.dex"
 DEX_REMOTE = "/data/local/tmp/gp_daemon.dex"
 INDEX_HTML = BASE_DIR / "index.html"
-MAPPING_FILE = BASE_DIR / "mapping.json"
 SETTINGS_FILE = BASE_DIR / "settings.json"
+DEFAULT_PROFILE = "silver-palace"
 
 PIN_ALPHABET = string.ascii_uppercase + string.digits
 HOST = os.environ.get("GP_HOST", "127.0.0.1")
@@ -29,6 +30,8 @@ PORT = int(os.environ.get("GP_PORT", "8765"))
 TOKEN = os.environ.get("GP_PIN") or "".join(secrets.choice(PIN_ALPHABET) for _ in range(6))
 DEBUG_KEYS = os.environ.get("GP_DEBUG", "1") != "0"
 DEVICE_ID_OVERRIDE = os.environ.get("GP_DEVICE_ID", "").strip()
+PROFILE_ENV = os.environ.get("GP_PROFILE", DEFAULT_PROFILE).strip() or DEFAULT_PROFILE
+MAPPING_OVERRIDE = os.environ.get("GP_MAPPING", "").strip()
 
 ZERO_AXES_CMD = "A 0 0 0 0 0 0 0 0\n"
 CAM_POINTER_ID = 0
@@ -71,8 +74,49 @@ def apply_curve(val: float, curve: float) -> float:
     return math.copysign(abs(v) ** curve, v)
 
 
-def load_mapping_raw() -> dict:
-    return json.loads(MAPPING_FILE.read_text(encoding="utf-8"))
+def list_available_profiles() -> list[str]:
+    if not PROFILES_DIR.is_dir():
+        return []
+    return sorted(
+        p.name for p in PROFILES_DIR.iterdir()
+        if p.is_dir() and (p / "mapping.json").is_file()
+    )
+
+
+def resolve_mapping_path(
+    profile: str | None = None,
+    mapping_override: str | None = None,
+) -> tuple[str, Path]:
+    override = MAPPING_OVERRIDE if mapping_override is None else mapping_override.strip()
+    if override:
+        custom = Path(override).expanduser()
+        if not custom.is_file():
+            raise FileNotFoundError(f"GP_MAPPING file tidak ditemukan: {custom}")
+        return custom.parent.name or "custom", custom
+
+    chosen = PROFILE_ENV if profile is None else (profile.strip() or DEFAULT_PROFILE)
+    if "/" in chosen or "\\" in chosen or chosen in (".", ".."):
+        avail = ", ".join(list_available_profiles()) or "(tidak ada)"
+        raise ValueError(f"Nama GP_PROFILE tidak valid: {chosen!r}. Profil tersedia: {avail}")
+
+    candidate = PROFILES_DIR / chosen / "mapping.json"
+    if not candidate.is_file():
+        avail = ", ".join(list_available_profiles()) or "(tidak ada)"
+        raise FileNotFoundError(
+            f"Profil '{chosen}' tidak ditemukan ({candidate}). Profil tersedia: {avail}"
+        )
+    return chosen, candidate
+
+
+def load_mapping_raw(
+    profile: str | None = None,
+    mapping_override: str | None = None,
+) -> tuple[str, Path, dict]:
+    prof_name, path = resolve_mapping_path(profile=profile, mapping_override=mapping_override)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict) and isinstance(data.get("profile"), str) and data["profile"].strip():
+        prof_name = data["profile"].strip()
+    return prof_name, path, data
 
 
 def load_settings(mapping: dict) -> dict:
@@ -233,12 +277,14 @@ class DaemonManager:
         self,
         serial: str,
         mapping: dict,
+        profile_name: str = DEFAULT_PROFILE,
         scale_x: float = 1.0,
         scale_y: float = 1.0,
         settings: dict | None = None,
     ) -> None:
         self.serial = serial
         self.mapping = mapping
+        self.profile_name = profile_name
         self.scale_x = scale_x
         self.scale_y = scale_y
         self.cam_cfg = mapping["camera"]
@@ -918,6 +964,7 @@ async def handle_index(_request: web.Request) -> web.Response:
 async def handle_mapping(request: web.Request) -> web.Response:
     state: BridgeState = request.app["state"]
     payload = dict(state.daemon.mapping)
+    payload["profile"] = state.daemon.profile_name
     payload["settings"] = state.daemon.current_settings()
     return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
@@ -927,6 +974,7 @@ async def handle_healthz(request: web.Request) -> web.Response:
     return web.json_response({
         "ok": True,
         "mode": "hybrid-v5",
+        "profile": state.daemon.profile_name,
         "mouse_mode": state.daemon.mouse_mode,
         "daemon": state.daemon.alive,
         "ws_connected": state.active_ws is not None and not state.active_ws.closed,
@@ -988,7 +1036,7 @@ async def on_cleanup(app: web.Application) -> None:
 
 
 def main() -> int:
-    raw_mapping = load_mapping_raw()
+    profile_name, mapping_path, raw_mapping = load_mapping_raw()
     serial = detect_adb_serial()
     target_size = detect_landscape_size(serial)
     mapping, sx, sy = scale_mapping(raw_mapping, target_size)
@@ -996,7 +1044,14 @@ def main() -> int:
     push_dex(serial)
     ensure_cursor_service(serial)
 
-    daemon = DaemonManager(serial, mapping, scale_x=sx, scale_y=sy, settings=settings)
+    daemon = DaemonManager(
+        serial,
+        mapping,
+        profile_name=profile_name,
+        scale_x=sx,
+        scale_y=sy,
+        settings=settings,
+    )
     state = BridgeState(daemon)
 
     app = web.Application()
@@ -1010,6 +1065,7 @@ def main() -> int:
 
     res = mapping.get("resolution", [1280, 720])
     log("Mode       : Hybrid v5 (Console-Grade: Mouse Mode, X/Y Curve, Haptics)")
+    log(f"Profil     : {profile_name} ({mapping_path})")
     log(f"Resolusi   : {res[0]}x{res[1]} (scale x={sx:.3f}, y={sy:.3f})")
     log(f"Mapping    : {len(daemon.btn_map)} tombol + {len(daemon.combo_taps)} tap combo + {len(daemon.combo_macros)} macro")
     log(

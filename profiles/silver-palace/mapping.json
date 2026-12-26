@@ -1,4 +1,7 @@
 {
+  "profile": "silver-palace",
+  "game": "Silver Palace",
+  "genre": "Action RPG / Open-World",
   "resolution": [1280, 720],
   "camera": {
     "anchor_x": 850,

@@ -294,6 +294,7 @@
         <div class="row" style="gap:6px">
           <span class="pill"><span id="wsDot" class="dot"></span><span id="wsLabel">WS: Putus</span></span>
           <span class="badge">HYBRID v5</span>
+          <span id="profileBadge" class="badge" style="color:#a7f3d0;background:rgba(34,197,94,.12);border-color:rgba(34,197,94,.35);display:none"></span>
         </div>
         <div class="row" style="gap:5px">
           <button id="btnHaptic" class="btn-sm on" type="button">Haptik: ON</button>
@@ -415,6 +416,7 @@
       };
 
       const mouseBanner = document.getElementById("mouseBanner");
+      const profileBadge = document.getElementById("profileBadge");
       const btnGrid = document.getElementById("btnGrid");
       const comboHints = document.getElementById("comboHints");
       const r2Title = document.getElementById("r2Title");
@@ -879,6 +881,11 @@
         .then((r) => r.ok ? r.json() : null)
         .then((m) => {
           if (!m) return;
+          const profLabel = m.game || m.profile || "";
+          if (profLabel) {
+            profileBadge.textContent = profLabel;
+            profileBadge.style.display = "inline-block";
+          }
           buildButtonsFromMapping(m);
           if (m.settings) {
             applySettingsUI(m.settings);

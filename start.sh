@@ -24,7 +24,18 @@ if [ ! -f "$BASE_DIR/gp_daemon.dex" ]; then
 fi
 
 GP_PIN="${GP_PIN:-$("$VENV_PY" -c 'import secrets, string; a = string.ascii_uppercase + string.digits; print("".join(secrets.choice(a) for _ in range(6)))')}"
-export GP_PIN GP_HOST="$HOST" GP_PORT="$PORT"
+GP_PROFILE="${GP_PROFILE:-silver-palace}"
+export GP_PIN GP_PROFILE GP_HOST="$HOST" GP_PORT="$PORT"
+[ -n "${GP_MAPPING:-}" ] && export GP_MAPPING
+
+if [ -z "${GP_MAPPING:-}" ] && [ ! -f "$BASE_DIR/profiles/$GP_PROFILE/mapping.json" ]; then
+  echo "[start.sh] Profil '$GP_PROFILE' tidak ditemukan di $BASE_DIR/profiles/" >&2
+  echo "[start.sh] Profil tersedia:" >&2
+  for d in "$BASE_DIR/profiles"/*/; do
+    [ -f "${d}mapping.json" ] && echo "  - $(basename "$d")" >&2
+  done
+  exit 1
+fi
 
 SERVER_PID=""
 CF_PID=""
@@ -87,6 +98,7 @@ done
 echo "========================================================"
 cat "$SERVER_LOG"
 echo "--------------------------------------------------------"
+echo "Profile    : ${GP_PROFILE}${GP_MAPPING:+ (override: $GP_MAPPING)}"
 echo "PIN        : $GP_PIN"
 echo "Local URL  : http://$HOST:$PORT/?token=$GP_PIN"
 if [ -n "$TUNNEL_URL" ]; then
