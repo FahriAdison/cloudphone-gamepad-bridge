@@ -997,9 +997,9 @@
           src.buffer = buf;
           src.connect(audioGain);
           const now = audioCtx.currentTime;
-          // Small 50ms jitter buffer; reset cleanly on underrun or excessive lag (>160ms)
-          if (audioNextTime < now + 0.015 || audioNextTime > now + 0.16) {
-            audioNextTime = now + 0.05;
+          // Tuned 90ms jitter buffer for 4G; reset cleanly on underrun or excessive lag (>260ms)
+          if (audioNextTime < now + 0.02 || audioNextTime > now + 0.26) {
+            audioNextTime = now + 0.09;
           }
           src.start(audioNextTime);
           audioNextTime += buf.duration;
