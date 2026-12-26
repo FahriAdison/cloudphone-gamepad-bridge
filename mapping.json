@@ -1,0 +1,54 @@
+{
+  "resolution": [1280, 720],
+  "camera": {
+    "anchor_x": 850,
+    "anchor_y": 220,
+    "min_x": 560,
+    "max_x": 1060,
+    "min_y": 100,
+    "max_y": 330,
+    "default_sensitivity": 18.0
+  },
+  "hold_drag": {
+    "button": 2,
+    "radius": 220.0,
+    "threshold": 0.25,
+    "default_sensitivity": 6.5
+  },
+  "buttons": {
+    "0": { "name": "A", "label": "Dodge / Dash", "x": 1145, "y": 610 },
+    "1": { "name": "B", "label": "Execute / Finisher", "x": 785, "y": 415 },
+    "2": { "name": "X", "label": "Basic Attack / Mata Werewolf", "x": 1018, "y": 540 },
+    "3": { "name": "Y", "label": "Skill / Ranged", "x": 895, "y": 455 },
+    "4": { "name": "L1", "label": "Parry / Lompat", "x": 1145, "y": 455 },
+    "5": { "name": "R1", "label": "Ultimate / Silver-Kinesis", "x": 895, "y": 610 },
+    "7": { "name": "R2", "label": "Interaksi / Pungut / Duduk", "x": 750, "y": 380 },
+    "8": { "name": "SELECT", "label": "Buka Minimap / Map", "x": 185, "y": 115 },
+    "9": { "name": "START", "label": "Menu Utama / Close X", "x": 1190, "y": 44 },
+    "10": { "name": "L3", "label": "TAP TO START", "x": 640, "y": 550 },
+    "11": { "name": "R3", "label": "Lock-On / Mount", "x": 805, "y": 645 },
+    "12": { "name": "DPAD_UP", "label": "Party 1", "x": 1145, "y": 155 },
+    "15": { "name": "DPAD_RIGHT", "label": "Party 2", "x": 1145, "y": 235 },
+    "13": { "name": "DPAD_DOWN", "label": "Party 3", "x": 1145, "y": 315 }
+  },
+  "combos": {
+    "modifier_button": 6,
+    "modifier_threshold": 0.35,
+    "taps": {
+      "8": { "name": "L2+SELECT", "label": "Exit / Keluar Combat", "x": 90, "y": 50 },
+      "9": { "name": "L2+START", "label": "TAP TO START", "x": 640, "y": 550 }
+    },
+    "macros": {
+      "2": {
+        "name": "L2+X",
+        "label": "Werewolf Inspect Drag",
+        "from_x": 1018,
+        "from_y": 540,
+        "to_x": 760,
+        "to_y": 540,
+        "drag_ms": 250,
+        "hold_ms": 150
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.log
+*.png
+*.jpg
+*.class
+*.dex
+*.apk
+*.keystore
+cloudflared
+settings.json
+out/
+cursor-overlay/build/

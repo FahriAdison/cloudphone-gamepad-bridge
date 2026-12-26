@@ -1,0 +1,896 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0b0e14" />
+  <title>Gamepad Bridge</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #131823;
+      --line: #232b3d;
+      --text: #e6ebf5;
+      --muted: #8b96ad;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --bad: #ef4444;
+      --accent: #38bdf8;
+      --mod: #a78bfa;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      min-height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, Roboto, sans-serif;
+      font-size: 13px;
+      overscroll-behavior: none;
+      user-select: none;
+    }
+    .wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      padding: 8px;
+      max-width: 720px;
+      margin: 0 auto;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 8px 10px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #1a2130;
+      border: 1px solid var(--line);
+    }
+    .badge {
+      font-size: 10px;
+      font-weight: 700;
+      color: #7dd3fc;
+      background: rgba(56,189,248,.12);
+      border: 1px solid rgba(56,189,248,.35);
+      border-radius: 999px;
+      padding: 2px 7px;
+      letter-spacing: .3px;
+    }
+    .mouse-banner {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 10px;
+      border-radius: 10px;
+      font-weight: 800;
+      font-size: 13px;
+      letter-spacing: .3px;
+      color: #1f1300;
+      background: linear-gradient(90deg, #fbbf24, #f59e0b);
+      border: 1px solid #fde68a;
+      box-shadow: 0 0 14px rgba(245,158,11,.35);
+    }
+    .mouse-banner.show { display: flex; }
+    body.mouse-active .card { border-color: rgba(245,158,11,.45); }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--bad);
+    }
+    .dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(34,197,94,.7); }
+    .dot.warn { background: var(--warn); }
+    .gp-name {
+      color: var(--muted);
+      font-size: 12px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 100%;
+    }
+    .gp-name strong { color: var(--text); }
+    .focus-pad {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      min-height: 62px;
+      padding: 9px;
+      border-radius: 12px;
+      border: 2px dashed var(--accent);
+      background: rgba(56,189,248,.08);
+      color: var(--text);
+      font-weight: 700;
+      font-size: 13px;
+      cursor: pointer;
+      outline: none;
+      transition: background .12s, border-color .12s;
+    }
+    .focus-pad:focus, .focus-pad.focused {
+      border-style: solid;
+      border-color: var(--ok);
+      background: rgba(34,197,94,.12);
+    }
+    .focus-pad small {
+      margin-top: 2px;
+      font-weight: 400;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .sticks {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .stick-box {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .pad {
+      position: relative;
+      width: 52px;
+      height: 52px;
+      border-radius: 50%;
+      background: #0d121c;
+      border: 1px solid var(--line);
+      flex: 0 0 auto;
+    }
+    .knob {
+      position: absolute;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: var(--accent);
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      box-shadow: 0 0 8px rgba(56,189,248,.6);
+    }
+    .knob.cam { background: var(--mod); box-shadow: 0 0 8px rgba(167,139,250,.65); }
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.35;
+    }
+    .bar {
+      height: 6px;
+      width: 100%;
+      background: #0d121c;
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      margin-top: 3px;
+    }
+    .bar > i {
+      display: block;
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+    }
+    .bar.mod > i { background: var(--mod); }
+    .triggers {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 6px;
+    }
+    .btns {
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 4px;
+    }
+    .b {
+      text-align: center;
+      padding: 5px 2px;
+      border-radius: 7px;
+      background: #0d121c;
+      border: 1px solid var(--line);
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--muted);
+      line-height: 1.25;
+      overflow: hidden;
+    }
+    .b span {
+      display: block;
+      font-weight: 400;
+      font-size: 9px;
+      opacity: .8;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .b.on {
+      background: var(--accent);
+      color: #06131c;
+      border-color: var(--accent);
+    }
+    .b.mod.on {
+      background: var(--mod);
+      color: #130b24;
+      border-color: var(--mod);
+    }
+    .hints {
+      margin-top: 6px;
+      font-size: 10px;
+      color: var(--muted);
+      text-align: center;
+      line-height: 1.4;
+    }
+    .hints b { color: #c4b5fd; font-weight: 600; }
+    .slider-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .slider-row + .slider-row {
+      margin-top: 5px;
+    }
+    .slider-row input[type=range] {
+      flex: 1;
+      accent-color: var(--accent);
+    }
+    .btn-sm {
+      background: #1a2130;
+      color: var(--text);
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      padding: 4px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-sm.on {
+      background: rgba(34,197,94,.18);
+      border-color: var(--ok);
+      color: #86efac;
+    }
+    .pin-box {
+      display: none;
+      gap: 6px;
+      align-items: center;
+    }
+    .pin-box.show { display: flex; }
+    .pin-box input {
+      width: 112px;
+      padding: 4px 8px;
+      border-radius: 7px;
+      border: 1px solid var(--line);
+      background: #0d121c;
+      color: var(--text);
+      font-family: ui-monospace, monospace;
+      font-size: 13px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div id="mouseBanner" class="mouse-banner">MOUSE MODE (L2+R3 keluar)</div>
+
+    <div class="card">
+      <div class="row">
+        <div class="row" style="gap:6px">
+          <span class="pill"><span id="wsDot" class="dot"></span><span id="wsLabel">WS: Putus</span></span>
+          <span class="badge">HYBRID v5</span>
+        </div>
+        <div class="row" style="gap:5px">
+          <button id="btnHaptic" class="btn-sm on" type="button">Haptik: ON</button>
+          <button id="btnReset" class="btn-sm" type="button">Reset</button>
+          <button id="btnReconnect" class="btn-sm" type="button">Sambung</button>
+        </div>
+      </div>
+      <div id="pinBox" class="pin-box" style="margin-top:8px">
+        <span class="mono">PIN:</span>
+        <input id="pinInput" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="PIN" />
+        <button id="btnPinGo" class="btn-sm" type="button">Pakai</button>
+      </div>
+      <div class="gp-name" style="margin-top:6px">Gamepad: <strong id="gpName">Belum terdeteksi (tekan tombol di gamepad)</strong></div>
+    </div>
+
+    <div id="focusPad" class="focus-pad" tabindex="0" role="button" aria-label="Tap di sini agar Chrome memegang fokus Gamepad">
+      Tap di sini agar Chrome memegang fokus Gamepad
+      <small id="focusHint">L-Stick Native &bull; R-Stick Kurva &amp; Multi-Touch</small>
+    </div>
+
+    <div class="card">
+      <div class="sticks">
+        <div class="stick-box">
+          <div class="pad"><div id="knobL" class="knob"></div></div>
+          <div class="mono">L-Stick<br>X: <span id="lx">0.00</span><br>Y: <span id="ly">0.00</span></div>
+        </div>
+        <div class="stick-box">
+          <div class="pad"><div id="knobR" class="knob cam"></div></div>
+          <div class="mono">R-Stick<br>X: <span id="rx">0.00</span><br>Y: <span id="ry">0.00</span></div>
+        </div>
+      </div>
+      <div class="triggers">
+        <div>
+          <div class="mono">L2 (Combo Mod): <span id="lt">0.00</span></div>
+          <div class="bar mod"><i id="ltBar"></i></div>
+        </div>
+        <div>
+          <div class="mono" id="r2Title">R2: <span id="rt">0.00</span></div>
+          <div class="bar"><i id="rtBar"></i></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div id="btnGrid" class="btns"></div>
+      <div id="comboHints" class="hints">
+        <b>L2+R3</b> Mouse Mode &bull; Tahan <b>X</b> + <b>R-Stick</b> Geser Mata
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="slider-row">
+        <span class="mono" style="width:110px">Deadzone</span>
+        <input id="dzSlider" type="range" min="0" max="0.30" step="0.01" value="0.10" />
+        <span id="dzVal" class="mono" style="width:36px;text-align:right">0.10</span>
+      </div>
+      <div class="slider-row">
+        <span class="mono" style="width:110px">Sens. Kam X</span>
+        <input id="camXSlider" type="range" min="4" max="50" step="1" value="22" />
+        <span id="camXVal" class="mono" style="width:36px;text-align:right">22</span>
+      </div>
+      <div class="slider-row">
+        <span class="mono" style="width:110px">Sens. Kam Y</span>
+        <input id="camYSlider" type="range" min="4" max="40" step="1" value="13" />
+        <span id="camYVal" class="mono" style="width:36px;text-align:right">13</span>
+      </div>
+      <div class="slider-row">
+        <span class="mono" style="width:110px">Kurva</span>
+        <input id="curveSlider" type="range" min="1.0" max="2.5" step="0.05" value="1.60" />
+        <span id="curveVal" class="mono" style="width:36px;text-align:right">1.60</span>
+      </div>
+      <div class="slider-row">
+        <span class="mono" style="width:110px">Sens. Drag Mata</span>
+        <input id="eyeSlider" type="range" min="2" max="20" step="0.5" value="6.5" />
+        <span id="eyeVal" class="mono" style="width:36px;text-align:right">6.5</span>
+      </div>
+      <div class="slider-row">
+        <span class="mono" style="width:110px">Kecepatan Kursor</span>
+        <input id="mouseSlider" type="range" min="4" max="36" step="1" value="14" />
+        <span id="mouseVal" class="mono" style="width:36px;text-align:right">14</span>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const STORAGE_KEY = "gp_bridge_settings_v5";
+      const FALLBACK_BUTTONS = [
+        [2, "X", "Atk/Mata"],
+        [1, "B", "Execute"],
+        [0, "A", "Dodge"],
+        [3, "Y", "Skill"],
+        [4, "L1", "Parry/Lmp"],
+        [5, "R1", "Ult/Grab"],
+        [7, "R2", "Interaksi"],
+        [11, "R3", "Lock/Mnt"],
+        [8, "SEL", "Map"],
+        [9, "STA", "Menu/X"],
+        [10, "L3", "Start"],
+        [12, "UP", "Party 1"],
+        [15, "RT", "Party 2"],
+        [13, "DN", "Party 3"],
+        [6, "L2", "Mod"],
+      ];
+      const PREFERRED_ORDER = [2, 1, 0, 3, 4, 5, 7, 11, 8, 9, 10, 12, 15, 13, 14, 6];
+      const SHORT_NAME = {
+        SELECT: "SEL",
+        START: "STA",
+        DPAD_UP: "UP",
+        DPAD_RIGHT: "RT",
+        DPAD_DOWN: "DN",
+        DPAD_LEFT: "LT",
+      };
+      // Haptic feedback presets: [durationMs, weakMagnitude, strongMagnitude]
+      const HAPTIC_PRESETS = {
+        4: [35, 0.35, 0.15], // Parry (L1)
+        1: [75, 0.70, 0.50], // Execute (B)
+        5: [90, 0.80, 0.65], // Ultimate (R1)
+      };
+
+      const mouseBanner = document.getElementById("mouseBanner");
+      const btnGrid = document.getElementById("btnGrid");
+      const comboHints = document.getElementById("comboHints");
+      const r2Title = document.getElementById("r2Title");
+      const wsDot = document.getElementById("wsDot");
+      const wsLabel = document.getElementById("wsLabel");
+      const gpName = document.getElementById("gpName");
+      const focusPad = document.getElementById("focusPad");
+      const focusHint = document.getElementById("focusHint");
+      const pinBox = document.getElementById("pinBox");
+      const pinInput = document.getElementById("pinInput");
+      const btnPinGo = document.getElementById("btnPinGo");
+      const btnHaptic = document.getElementById("btnHaptic");
+      const btnReset = document.getElementById("btnReset");
+      const btnReconnect = document.getElementById("btnReconnect");
+
+      const dzSlider = document.getElementById("dzSlider");
+      const dzVal = document.getElementById("dzVal");
+      const camXSlider = document.getElementById("camXSlider");
+      const camXVal = document.getElementById("camXVal");
+      const camYSlider = document.getElementById("camYSlider");
+      const camYVal = document.getElementById("camYVal");
+      const curveSlider = document.getElementById("curveSlider");
+      const curveVal = document.getElementById("curveVal");
+      const eyeSlider = document.getElementById("eyeSlider");
+      const eyeVal = document.getElementById("eyeVal");
+      const mouseSlider = document.getElementById("mouseSlider");
+      const mouseVal = document.getElementById("mouseVal");
+
+      const knobL = document.getElementById("knobL");
+      const knobR = document.getElementById("knobR");
+      const elLx = document.getElementById("lx");
+      const elLy = document.getElementById("ly");
+      const elRx = document.getElementById("rx");
+      const elRy = document.getElementById("ry");
+      const elLt = document.getElementById("lt");
+      const ltBar = document.getElementById("ltBar");
+      const rtBar = document.getElementById("rtBar");
+
+      let activeButtons = FALLBACK_BUTTONS.slice();
+      let modButton = 6;
+      let modThreshold = 0.35;
+      let isMouseMode = false;
+      let btnEls = {};
+      const prevButtons = {};
+
+      function compactLabel(label) {
+        return String(label || "").split("/")[0].trim().slice(0, 10);
+      }
+
+      function setMouseModeUI(enabled) {
+        isMouseMode = !!enabled;
+        mouseBanner.classList.toggle("show", isMouseMode);
+        document.body.classList.toggle("mouse-active", isMouseMode);
+        focusHint.textContent = isMouseMode
+          ? "MOUSE MODE: Stick = Kursor • A = Klik/Drag • B = Close X"
+          : "Fokus aktif — L-Stick Native • R-Stick Kurva & Multi-Touch";
+      }
+
+      function renderButtons(list) {
+        btnGrid.innerHTML = "";
+        btnEls = {};
+        activeButtons = list;
+        for (const [idx, label, sub] of list) {
+          const el = document.createElement("div");
+          el.className = "b" + (idx === modButton ? " mod" : "");
+          const nameEl = document.createTextNode(label);
+          const subEl = document.createElement("span");
+          subEl.textContent = sub;
+          el.appendChild(nameEl);
+          el.appendChild(subEl);
+          btnGrid.appendChild(el);
+          btnEls[idx] = el;
+          if (prevButtons[idx] === 1) el.classList.add("on");
+        }
+      }
+
+      function buildButtonsFromMapping(mapping) {
+        const btns = mapping && mapping.buttons ? mapping.buttons : null;
+        if (!btns) return;
+        if (mapping.combos) {
+          if (typeof mapping.combos.modifier_button === "number") {
+            modButton = mapping.combos.modifier_button;
+          }
+          if (typeof mapping.combos.modifier_threshold === "number") {
+            modThreshold = mapping.combos.modifier_threshold;
+          }
+        }
+        const entries = Object.keys(btns).map((k) => [parseInt(k, 10), btns[k]]);
+        entries.sort((a, b) => {
+          const ai = PREFERRED_ORDER.indexOf(a[0]);
+          const bi = PREFERRED_ORDER.indexOf(b[0]);
+          return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi);
+        });
+        const list = entries.map(([idx, info]) => {
+          const rawName = info.name || `B${idx}`;
+          const shortName = SHORT_NAME[rawName] || rawName;
+          return [idx, shortName, compactLabel(info.label || "")];
+        });
+        if (!btns[String(modButton)]) {
+          list.push([modButton, "L2", "Mod"]);
+        }
+        renderButtons(list);
+
+        if (btns["7"] && btns["7"].label) {
+          const curRt = rtBar.style.width ? (parseFloat(rtBar.style.width) / 100).toFixed(2) : "0.00";
+          r2Title.innerHTML = `R2 (${compactLabel(btns["7"].label)}): <span id="rt">${curRt}</span>`;
+        }
+        const hints = ["<b>L2+R3</b> Mouse"];
+        const combos = mapping.combos || {};
+        for (const group of [combos.macros || {}, combos.taps || {}]) {
+          for (const cfg of Object.values(group)) {
+            if (cfg && cfg.name && cfg.label) {
+              hints.push(`<b>${cfg.name}</b> ${compactLabel(cfg.label)}`);
+            }
+          }
+        }
+        comboHints.innerHTML = hints.join(" &bull; ") +
+          "<br>Tahan <b>X</b> + <b>R-Stick</b> = Geser Mata halus (L-Stick tetap jalan!)";
+      }
+
+      renderButtons(FALLBACK_BUTTONS);
+
+      function loadLocalSettings() {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY);
+          return raw ? JSON.parse(raw) : {};
+        } catch {
+          return {};
+        }
+      }
+
+      const localCfg = loadLocalSettings();
+      let hapticEnabled = localCfg.haptic !== false;
+      let deadzone = typeof localCfg.deadzone === "number" ? localCfg.deadzone : parseFloat(dzSlider.value);
+      let camSensX = typeof localCfg.cam_sens_x === "number" ? localCfg.cam_sens_x : parseFloat(camXSlider.value);
+      let camSensY = typeof localCfg.cam_sens_y === "number" ? localCfg.cam_sens_y : parseFloat(camYSlider.value);
+      let camCurve = typeof localCfg.cam_curve === "number" ? localCfg.cam_curve : parseFloat(curveSlider.value);
+      let eyeSens = typeof localCfg.eye_drag_sensitivity === "number" ? localCfg.eye_drag_sensitivity : parseFloat(eyeSlider.value);
+      let mouseSpeed = typeof localCfg.mouse_speed === "number" ? localCfg.mouse_speed : parseFloat(mouseSlider.value);
+
+      function saveLocalSettings() {
+        try {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify({
+            haptic: hapticEnabled,
+            deadzone,
+            cam_sens_x: camSensX,
+            cam_sens_y: camSensY,
+            cam_curve: camCurve,
+            eye_drag_sensitivity: eyeSens,
+            mouse_speed: mouseSpeed,
+          }));
+        } catch {
+          // ignore storage errors
+        }
+      }
+
+      function updateHapticUI() {
+        btnHaptic.textContent = hapticEnabled ? "Haptik: ON" : "Haptik: OFF";
+        btnHaptic.classList.toggle("on", hapticEnabled);
+      }
+      updateHapticUI();
+
+      btnHaptic.addEventListener("click", () => {
+        hapticEnabled = !hapticEnabled;
+        updateHapticUI();
+        saveLocalSettings();
+      });
+
+      function playHaptic(gp, btnIdx) {
+        if (!hapticEnabled || isMouseMode || !gp) return;
+        const preset = HAPTIC_PRESETS[btnIdx];
+        if (!preset) return;
+        try {
+          const act = gp.vibrationActuator;
+          if (act && typeof act.playEffect === "function") {
+            act.playEffect("dual-rumble", {
+              duration: preset[0],
+              weakMagnitude: preset[1],
+              strongMagnitude: preset[2],
+            }).catch(() => {});
+          }
+        } catch {
+          // safely ignore unsupported browsers/controllers
+        }
+      }
+
+      function applySettingsUI(s) {
+        if (!s) return;
+        if (typeof s.deadzone === "number" && Number.isFinite(s.deadzone)) {
+          deadzone = s.deadzone;
+          dzSlider.value = `${deadzone}`;
+          dzVal.textContent = deadzone.toFixed(2);
+        }
+        if (typeof s.cam_sens_x === "number" && Number.isFinite(s.cam_sens_x)) {
+          camSensX = s.cam_sens_x;
+          camXSlider.value = `${camSensX}`;
+          camXVal.textContent = `${camSensX}`;
+        }
+        if (typeof s.cam_sens_y === "number" && Number.isFinite(s.cam_sens_y)) {
+          camSensY = s.cam_sens_y;
+          camYSlider.value = `${camSensY}`;
+          camYVal.textContent = `${camSensY}`;
+        }
+        if (typeof s.cam_curve === "number" && Number.isFinite(s.cam_curve)) {
+          camCurve = s.cam_curve;
+          curveSlider.value = `${camCurve}`;
+          curveVal.textContent = camCurve.toFixed(2);
+        }
+        if (typeof s.eye_drag_sensitivity === "number" && Number.isFinite(s.eye_drag_sensitivity)) {
+          eyeSens = s.eye_drag_sensitivity;
+          eyeSlider.value = `${eyeSens}`;
+          eyeVal.textContent = eyeSens.toFixed(1);
+        }
+        if (typeof s.mouse_speed === "number" && Number.isFinite(s.mouse_speed)) {
+          mouseSpeed = s.mouse_speed;
+          mouseSlider.value = `${mouseSpeed}`;
+          mouseVal.textContent = `${mouseSpeed}`;
+        }
+      }
+      applySettingsUI({
+        deadzone,
+        cam_sens_x: camSensX,
+        cam_sens_y: camSensY,
+        cam_curve: camCurve,
+        eye_drag_sensitivity: eyeSens,
+        mouse_speed: mouseSpeed,
+      });
+
+      const params = new URLSearchParams(window.location.search);
+      let token = params.get("token") || "";
+      if (!token) pinBox.classList.add("show");
+
+      let ws = null;
+      let reconnectTimer = null;
+      let lastAxesKey = "";
+      let activeGpIndex = -1;
+
+      function sendRaw(line) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(line);
+        }
+      }
+
+      dzSlider.addEventListener("input", () => {
+        deadzone = parseFloat(dzSlider.value);
+        dzVal.textContent = deadzone.toFixed(2);
+        saveLocalSettings();
+        sendRaw(`D ${deadzone}`);
+      });
+      camXSlider.addEventListener("input", () => {
+        camSensX = parseFloat(camXSlider.value);
+        camXVal.textContent = `${camSensX}`;
+        saveLocalSettings();
+        sendRaw(`SX ${camSensX}`);
+      });
+      camYSlider.addEventListener("input", () => {
+        camSensY = parseFloat(camYSlider.value);
+        camYVal.textContent = `${camSensY}`;
+        saveLocalSettings();
+        sendRaw(`SY ${camSensY}`);
+      });
+      curveSlider.addEventListener("input", () => {
+        camCurve = parseFloat(curveSlider.value);
+        curveVal.textContent = camCurve.toFixed(2);
+        saveLocalSettings();
+        sendRaw(`SC ${camCurve}`);
+      });
+      eyeSlider.addEventListener("input", () => {
+        eyeSens = parseFloat(eyeSlider.value);
+        eyeVal.textContent = eyeSens.toFixed(1);
+        saveLocalSettings();
+        sendRaw(`E ${eyeSens}`);
+      });
+      mouseSlider.addEventListener("input", () => {
+        mouseSpeed = parseFloat(mouseSlider.value);
+        mouseVal.textContent = `${mouseSpeed}`;
+        saveLocalSettings();
+        sendRaw(`MS ${mouseSpeed}`);
+      });
+
+      function setWsStatus(state, text) {
+        wsDot.className = "dot" + (state === "ok" ? " ok" : state === "warn" ? " warn" : "");
+        wsLabel.textContent = text;
+      }
+
+      function sendReset() {
+        sendRaw("R");
+        lastAxesKey = "";
+        setMouseModeUI(false);
+        for (const [idx] of activeButtons) {
+          prevButtons[idx] = 0;
+          if (btnEls[idx]) btnEls[idx].classList.remove("on");
+        }
+      }
+
+      function connectWs() {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+          ws.close();
+        }
+        if (!token) {
+          setWsStatus("bad", "WS: Butuh PIN");
+          pinBox.classList.add("show");
+          return;
+        }
+        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+        const url = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
+        setWsStatus("warn", "WS: Menyambung...");
+        try {
+          ws = new WebSocket(url);
+        } catch (err) {
+          setWsStatus("bad", "WS: Gagal");
+          return;
+        }
+        ws.onopen = () => {
+          setWsStatus("ok", "WS: Terhubung");
+          lastAxesKey = "";
+        };
+        ws.onmessage = (ev) => {
+          const msg = String(ev.data || "").trim();
+          if (msg === "MODE mouse") {
+            setMouseModeUI(true);
+          } else if (msg === "MODE game") {
+            setMouseModeUI(false);
+          }
+        };
+        ws.onclose = (ev) => {
+          setMouseModeUI(false);
+          setWsStatus("bad", ev.code === 1000 || ev.code === 1006 || ev.code === 4000 ? "WS: Putus" : `WS: Putus (${ev.code})`);
+          if (ev.code !== 4000 && token) {
+            reconnectTimer = setTimeout(connectWs, 1500);
+          }
+        };
+        ws.onerror = () => setWsStatus("bad", "WS: Error");
+      }
+
+      btnPinGo.addEventListener("click", () => {
+        const val = pinInput.value.trim();
+        if (/^[A-Za-z0-9_-]{4,32}$/.test(val)) {
+          token = val;
+          pinBox.classList.remove("show");
+          connectWs();
+        }
+      });
+      pinInput.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") btnPinGo.click();
+      });
+      btnReconnect.addEventListener("click", connectWs);
+      btnReset.addEventListener("click", sendReset);
+
+      function updateFocusUi(hasFocus) {
+        focusPad.classList.toggle("focused", hasFocus);
+        if (!isMouseMode) {
+          focusHint.textContent = hasFocus
+            ? "Fokus aktif — L-Stick Native • R-Stick Kurva & Multi-Touch"
+            : "Tidak fokus — tap area ini jika input berhenti";
+        }
+      }
+      focusPad.addEventListener("pointerdown", () => {
+        focusPad.focus();
+        updateFocusUi(true);
+      });
+      focusPad.addEventListener("click", () => {
+        focusPad.focus();
+        updateFocusUi(true);
+      });
+      window.addEventListener("focus", () => updateFocusUi(true));
+      window.addEventListener("blur", () => updateFocusUi(false));
+
+      window.addEventListener("gamepadconnected", (ev) => {
+        activeGpIndex = ev.gamepad.index;
+        gpName.textContent = `${ev.gamepad.id} (#${ev.gamepad.index})`;
+      });
+      window.addEventListener("gamepaddisconnected", (ev) => {
+        if (ev.gamepad.index === activeGpIndex) {
+          activeGpIndex = -1;
+          gpName.textContent = "Terputus";
+          sendReset();
+        }
+      });
+      window.addEventListener("pagehide", sendReset);
+
+      function applyDz(v) {
+        if (typeof v !== "number" || !Number.isFinite(v)) return 0;
+        if (Math.abs(v) < deadzone) return 0;
+        const scaled = (Math.abs(v) - deadzone) / (1 - deadzone);
+        return Math.sign(v) * Math.min(1, scaled);
+      }
+
+      function pickGamepad() {
+        const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+        if (activeGpIndex >= 0 && pads[activeGpIndex]) {
+          return pads[activeGpIndex];
+        }
+        for (let i = 0; i < pads.length; i++) {
+          if (pads[i]) {
+            activeGpIndex = i;
+            gpName.textContent = `${pads[i].id} (#${i})`;
+            return pads[i];
+          }
+        }
+        return null;
+      }
+
+      function tick() {
+        const gp = pickGamepad();
+        if (gp) {
+          const lx = applyDz(gp.axes[0] || 0);
+          const ly = applyDz(gp.axes[1] || 0);
+          const rx = applyDz(gp.axes[2] || 0);
+          const ry = applyDz(gp.axes[3] || 0);
+          const ltRaw = gp.buttons[6] ? gp.buttons[6].value : 0;
+          const rtRaw = gp.buttons[7] ? gp.buttons[7].value : 0;
+          const lt = ltRaw < deadzone ? 0 : Math.min(1, ltRaw);
+          const rt = rtRaw < deadzone ? 0 : Math.min(1, rtRaw);
+
+          knobL.style.transform = `translate(calc(-50% + ${(lx * 18).toFixed(1)}px), calc(-50% + ${(ly * 18).toFixed(1)}px))`;
+          knobR.style.transform = `translate(calc(-50% + ${(rx * 18).toFixed(1)}px), calc(-50% + ${(ry * 18).toFixed(1)}px))`;
+          elLx.textContent = lx.toFixed(2);
+          elLy.textContent = ly.toFixed(2);
+          elRx.textContent = rx.toFixed(2);
+          elRy.textContent = ry.toFixed(2);
+          elLt.textContent = lt.toFixed(2);
+          const rtEl = document.getElementById("rt");
+          if (rtEl) rtEl.textContent = rt.toFixed(2);
+          ltBar.style.width = `${(lt * 100).toFixed(0)}%`;
+          rtBar.style.width = `${(rt * 100).toFixed(0)}%`;
+
+          const out = [];
+          const axesLine = `A ${lx.toFixed(3)} ${ly.toFixed(3)} ${rx.toFixed(3)} ${ry.toFixed(3)} ${lt.toFixed(3)} ${rt.toFixed(3)} 0 0`;
+          if (axesLine !== lastAxesKey) {
+            lastAxesKey = axesLine;
+            out.push(axesLine);
+          }
+
+          const ordered = [modButton, ...activeButtons.map(([i]) => i).filter((i) => i !== modButton)];
+          for (const idx of ordered) {
+            const btn = gp.buttons[idx];
+            const triggerDown = (idx === 6 && lt > modThreshold) || (idx === 7 && rt > modThreshold);
+            const pressed = btn && (btn.pressed || triggerDown) ? 1 : 0;
+            if (pressed !== (prevButtons[idx] || 0)) {
+              prevButtons[idx] = pressed;
+              if (btnEls[idx]) btnEls[idx].classList.toggle("on", pressed === 1);
+              out.push(`B ${idx} ${pressed}`);
+              if (pressed === 1) {
+                playHaptic(gp, idx);
+              }
+            }
+          }
+
+          if (out.length > 0) {
+            sendRaw(out.join("\n"));
+          }
+        }
+        requestAnimationFrame(tick);
+      }
+
+      fetch("/mapping.json", { cache: "no-store" })
+        .then((r) => r.ok ? r.json() : null)
+        .then((m) => {
+          if (!m) return;
+          buildButtonsFromMapping(m);
+          if (m.settings) {
+            applySettingsUI(m.settings);
+            saveLocalSettings();
+          }
+        })
+        .catch(() => {});
+
+      updateFocusUi(document.hasFocus());
+      connectWs();
+      requestAnimationFrame(tick);
+    })();
+  </script>
+</body>
+</html>
