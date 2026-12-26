@@ -57,10 +57,12 @@ Play **100% fullscreen in one Chrome tab** without split-screen while keeping ga
 - `server.py` parses Annex-B NAL units, caches SPS/PPS, prepends SPS+PPS on every keyframe, and drops stale delta frames under backpressure to keep latency real-time.
 - `index.html` decodes frames using **HTML5 WebCodecs (`VideoDecoder`, `optimizeForLatency: true`, `prefer-hardware`)** onto a fullscreen `<canvas>` and calls `frame.close()` immediately after draw.
 - Presets:
-  - **`720p 60fps (4 Mbps)`** *(default)* — `max_size=1280, fps=60, bitrate=4000000`
-  - **`540p 60fps (2.5 Mbps)`** — `max_size=960, fps=60, bitrate=2500000`
-  - **`720p 30fps (2.5 Mbps)`** — `max_size=1280, fps=30, bitrate=2500000`
-- The floating HUD pill shows live decoded video **`FPS`**, `WS`/`DMN` status, `GAME`/`MOUSE` badge (+ **`Salin`** coordinates), **Reset**, and **Keluar**.
+  - **`720p 60fps (6 Mbps)`** *(default)* — `max_size=1280, fps=60, bitrate=6000000`
+  - **`720p 60fps (4 Mbps)`** — `max_size=1280, fps=60, bitrate=4000000`
+  - **`540p 60fps (3 Mbps)`** — `max_size=960, fps=60, bitrate=3000000`
+- Uses framed `scrcpy-server 5.2` streaming (`i-frame-interval=2`, HW encoder default `c2.rk.avc.encoder`, `video_queue maxsize=12`) with strict GOP integrity (after any backlog drop, all P-frames are skipped until the next IDR keyframe).
+- Streams internal Android 12 game audio (`audio_source=output`, `audio_codec=opus`, 48kHz stereo, `c2.android.opus.encoder`) multiplexed on the same `/video` WebSocket and plays low-latency via WebCodecs `AudioDecoder` + Web Audio API (~50ms jitter buffer).
+- The floating HUD pill shows live decoded video **`FPS`**, audio status badge (`🔊`/`🔇`) + **Suara ON/OFF** toggle, `WS`/`DMN` status, `GAME`/`MOUSE` badge (+ **`Salin`** coordinates), **Reset**, and **Keluar**.
 
 ### Option B: VDO.Ninja Embed *(Optional)*
 
@@ -159,7 +161,7 @@ adb shell am start-foreground-service -n com.gpbridge.cursor/.CursorService
 - `GET /profiles?token=<PIN>` — list valid profiles under `profiles/`
 - `POST /switch-profile?token=<PIN>` — body `{"profile": "<name>"}` to live-switch profile
 - `POST /settings/stream?token=<PIN>` — body `{"stream_id": "..."}` to persist VDO.Ninja Stream ID or `https://vdo.ninja/...` URL in `settings.json`
-- `WS /video?token=<PIN>&max_size=1280&fps=60&bitrate=4000000` — on-demand binary H.264 Annex-B stream (`0x01` keyframe w/ SPS+PPS, `0x00` delta)
+- `WS /video?token=<PIN>&max_size=1280&fps=60&bitrate=6000000&audio=1` — on-demand framed `scrcpy` H.264 + Opus stream (`0x00` delta, `0x01` keyframe w/ SPS+PPS, `0x02` Opus audio frame, `0x03` `OpusHead` config)
 
 ## WebSocket Protocol (`/ws?token=<PIN>`)
 

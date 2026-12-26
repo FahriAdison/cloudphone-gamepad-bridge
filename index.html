@@ -502,9 +502,9 @@
         </select>
         <div id="scrcpyOptions" class="row" style="gap:6px">
           <select id="scrcpyPreset" class="profile-select" aria-label="Preset Video scrcpy">
-            <option value="1280x60x4000000">720p 60fps (4 Mbps) — Default</option>
-            <option value="960x60x2500000">540p 60fps (2.5 Mbps)</option>
-            <option value="1280x30x2500000">720p 30fps (2.5 Mbps)</option>
+            <option value="1280x60x6000000">720p 60fps (6 Mbps) — Default</option>
+            <option value="1280x60x4000000">720p 60fps (4 Mbps)</option>
+            <option value="960x60x3000000">540p 60fps (3 Mbps)</option>
           </select>
         </div>
         <div id="vdoOptions" style="display:none;flex-direction:column;gap:6px">
@@ -604,10 +604,11 @@
       </button>
       <div class="hud-body">
         <span id="hudFpsBadge" class="badge" style="display:none">0 FPS</span>
+        <span id="hudAudioBadge" class="badge" style="display:none" title="Status Audio">🔊</span>
         <span id="hudDaemonBadge" class="badge bad" style="display:none">DMN</span>
         <span id="hudModeBadge" class="badge">GAME</span>
         <button id="hudCopyPos" class="hud-btn warn" type="button" style="display:none">[640,360] Salin</button>
-        <button id="hudAudio" class="hud-btn" type="button">Tap Video / Suara</button>
+        <button id="hudAudio" class="hud-btn" type="button">Suara ON</button>
         <button id="hudReset" class="hud-btn" type="button">Reset</button>
         <button id="hudExit" class="hud-btn danger" type="button">Keluar</button>
       </div>
@@ -688,6 +689,7 @@
       const hudCollapse = document.getElementById("hudCollapse");
       const hudWsDot = document.getElementById("hudWsDot");
       const hudFpsBadge = document.getElementById("hudFpsBadge");
+      const hudAudioBadge = document.getElementById("hudAudioBadge");
       const hudDaemonBadge = document.getElementById("hudDaemonBadge");
       const hudModeBadge = document.getElementById("hudModeBadge");
       const hudCopyPos = document.getElementById("hudCopyPos");
@@ -731,6 +733,13 @@
       let wakeLockSentinel = null;
       let videoWs = null;
       let videoDecoder = null;
+      let audioDecoder = null;
+      let audioCtx = null;
+      let audioGain = null;
+      let audioMuted = false;
+      let audioSupported = typeof AudioDecoder !== "undefined";
+      let audioNextTime = 0;
+      let audioTimestampUs = 0;
       let videoReconnectTimer = null;
       let decoderWaitingKey = true;
       let decoderConfiguredCodec = "";
@@ -901,6 +910,133 @@
         return "avc1.42C020";
       }
 
+      function syncAudioHud() {
+        const isScrcpy = activeVideoSource === "scrcpy";
+        if (!isScrcpy) {
+          hudAudioBadge.style.display = "none";
+          return;
+        }
+        hudAudioBadge.style.display = "inline-block";
+        if (!audioSupported) {
+          hudAudioBadge.textContent = "🔇";
+          hudAudio.textContent = "No Audio API";
+          return;
+        }
+        hudAudioBadge.textContent = audioMuted ? "🔇" : "🔊";
+        hudAudio.textContent = audioMuted ? "Suara OFF" : "Suara ON";
+      }
+
+      function initAudioContext() {
+        if (!audioSupported) return;
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) {
+          audioSupported = false;
+          return;
+        }
+        try {
+          if (!audioCtx || audioCtx.state === "closed") {
+            audioCtx = new AudioCtx({ sampleRate: 48000, latencyHint: "interactive" });
+            audioGain = audioCtx.createGain();
+            audioGain.gain.value = audioMuted ? 0 : 1;
+            audioGain.connect(audioCtx.destination);
+          }
+          if (audioCtx.state === "suspended") {
+            audioCtx.resume().catch(() => {});
+          }
+          audioNextTime = 0;
+        } catch {
+          audioSupported = false;
+        }
+      }
+
+      function stopAudioPlayback() {
+        if (audioDecoder) {
+          try {
+            if (audioDecoder.state !== "closed") audioDecoder.close();
+          } catch {}
+          audioDecoder = null;
+        }
+        audioNextTime = 0;
+        audioTimestampUs = 0;
+      }
+
+      function destroyAudioContext() {
+        stopAudioPlayback();
+        if (audioCtx) {
+          try { audioCtx.close().catch(() => {}); } catch {}
+          audioCtx = null;
+          audioGain = null;
+        }
+      }
+
+      function scheduleAudioData(audioData) {
+        try {
+          if (!audioCtx || !audioGain || audioCtx.state !== "running") return;
+          const frames = audioData.numberOfFrames;
+          const ch = audioData.numberOfChannels || 2;
+          const sr = audioData.sampleRate || 48000;
+          if (frames <= 0) return;
+          const buf = audioCtx.createBuffer(ch, frames, sr);
+          const isPlanar = audioData.format && audioData.format.endsWith("-planar");
+          if (isPlanar) {
+            for (let c = 0; c < ch; c++) {
+              const dst = buf.getChannelData(c);
+              audioData.copyTo(dst, { planeIndex: c, format: "f32-planar" });
+            }
+          } else {
+            const interleaved = new Float32Array(frames * ch);
+            audioData.copyTo(interleaved, { planeIndex: 0, format: "f32" });
+            for (let c = 0; c < ch; c++) {
+              const dst = buf.getChannelData(c);
+              for (let i = 0; i < frames; i++) {
+                dst[i] = interleaved[i * ch + c];
+              }
+            }
+          }
+          const src = audioCtx.createBufferSource();
+          src.buffer = buf;
+          src.connect(audioGain);
+          const now = audioCtx.currentTime;
+          // Small 50ms jitter buffer; reset cleanly on underrun or excessive lag (>160ms)
+          if (audioNextTime < now + 0.015 || audioNextTime > now + 0.16) {
+            audioNextTime = now + 0.05;
+          }
+          src.start(audioNextTime);
+          audioNextTime += buf.duration;
+        } catch {
+          // Ignore transient audio scheduling error without disturbing video
+        } finally {
+          audioData.close();
+        }
+      }
+
+      function configureAudioDecoder(opusHeadBytes) {
+        if (!audioSupported || !audioCtx) return;
+        stopAudioPlayback();
+        try {
+          audioDecoder = new AudioDecoder({
+            output: scheduleAudioData,
+            error: (err) => {
+              console.warn("WebCodecs AudioDecoder error:", err);
+              stopAudioPlayback();
+            },
+          });
+          const cfg = {
+            codec: "opus",
+            sampleRate: 48000,
+            numberOfChannels: 2,
+          };
+          if (opusHeadBytes && opusHeadBytes.byteLength >= 19) {
+            // Copy into standalone buffer so detached view issues cannot happen
+            cfg.description = opusHeadBytes.slice().buffer;
+          }
+          audioDecoder.configure(cfg);
+        } catch (err) {
+          console.warn("AudioDecoder configure failed:", err);
+          stopAudioPlayback();
+        }
+      }
+
       function stopScrcpyVideo() {
         if (videoReconnectTimer) {
           clearTimeout(videoReconnectTimer);
@@ -916,9 +1052,11 @@
           } catch {}
           videoDecoder = null;
         }
+        stopAudioPlayback();
         decoderWaitingKey = true;
         decoderConfiguredCodec = "";
         fpsFrames = 0;
+        fpsWindowStart = 0;
         lastFpsShown = -1;
         hudFpsBadge.style.display = "none";
       }
@@ -930,6 +1068,9 @@
           } catch {}
         }
         decoderConfiguredCodec = codecStr;
+        fpsFrames = 0;
+        fpsWindowStart = 0;
+        lastFpsShown = -1;
         videoDecoder = new VideoDecoder({
           output: (frame) => {
             try {
@@ -984,12 +1125,16 @@
         }
         const [maxSize, fps, bitrate] = scrcpyPreset.value.split("x");
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-        const url = `${proto}//${window.location.host}/video?token=${encodeURIComponent(token)}&max_size=${maxSize}&fps=${fps}&bitrate=${bitrate}`;
+        const audioParam = audioSupported ? "1" : "0";
+        const url = `${proto}//${window.location.host}/video?token=${encodeURIComponent(token)}&max_size=${maxSize}&fps=${fps}&bitrate=${bitrate}&audio=${audioParam}`;
         hudFpsBadge.textContent = "... FPS";
         hudFpsBadge.style.display = "inline-block";
         decoderWaitingKey = true;
         fpsFrames = 0;
         fpsWindowStart = 0;
+        lastFpsShown = -1;
+        initAudioContext();
+        syncAudioHud();
 
         try {
           videoWs = new WebSocket(url);
@@ -1001,9 +1146,33 @@
         videoWs.onmessage = (ev) => {
           if (!(ev.data instanceof ArrayBuffer) || ev.data.byteLength <= 1) return;
           const view = new Uint8Array(ev.data);
-          const isKey = view[0] === 1;
+          const pktType = view[0];
           const payload = view.subarray(1);
 
+          // Multiplexed Opus audio packets (0x03 = OpusHead config, 0x02 = Opus frame)
+          if (pktType === 3) {
+            if (audioSupported) configureAudioDecoder(payload);
+            return;
+          }
+          if (pktType === 2) {
+            if (!audioSupported || !audioCtx) return;
+            if (!audioDecoder || audioDecoder.state !== "configured") {
+              configureAudioDecoder(null);
+            }
+            if (!audioDecoder || audioDecoder.state !== "configured" || audioDecoder.decodeQueueSize > 12) return;
+            try {
+              const aChunk = new EncodedAudioChunk({
+                type: "key",
+                timestamp: audioTimestampUs,
+                data: payload,
+              });
+              audioTimestampUs += 20000;
+              audioDecoder.decode(aChunk);
+            } catch {}
+            return;
+          }
+
+          const isKey = pktType === 1;
           if (!isKey && decoderWaitingKey) return;
           if (isKey) {
             const codec = extractAvcCodecFromAnnexB(payload);
@@ -1017,8 +1186,8 @@
               }
             }
             decoderWaitingKey = false;
-          } else if (!videoDecoder || videoDecoder.state !== "configured" || videoDecoder.decodeQueueSize > 3) {
-            // Drop delta frames on backlog so latency stays real-time
+          } else if (!videoDecoder || videoDecoder.state !== "configured" || videoDecoder.decodeQueueSize > 4) {
+            // Strict GOP guard: never feed delta frames after backlog drop or error
             decoderWaitingKey = true;
             return;
           }
@@ -1058,8 +1227,9 @@
           theaterFrame.style.display = "none";
           theaterFrame.src = "";
           theaterCanvas.style.display = "block";
-          hudAudio.style.display = "none";
+          hudAudio.style.display = "inline-block";
           if (!startScrcpyVideo()) return;
+          syncAudioHud();
         } else {
           let url;
           try {
@@ -1070,10 +1240,13 @@
           }
           saveStreamIdToServer(streamInput.value);
           stopScrcpyVideo();
+          destroyAudioContext();
           theaterCanvas.style.display = "none";
           theaterFrame.style.display = "block";
           theaterFrame.src = url;
           hudAudio.style.display = "inline-block";
+          hudAudio.textContent = "Tap Video / Suara";
+          hudAudioBadge.style.display = "none";
           hudFpsBadge.style.display = "none";
         }
 
@@ -1105,9 +1278,11 @@
         document.body.classList.remove("theater-active");
         setVideoInteractive(false);
         stopScrcpyVideo();
+        destroyAudioContext();
         theaterFrame.src = "";
         theaterCanvas.style.display = "none";
         theaterFrame.style.display = "none";
+        hudAudioBadge.style.display = "none";
         releaseWakeLock();
         try {
           if (screen.orientation && screen.orientation.unlock) {
@@ -1125,7 +1300,18 @@
       btnTheater.addEventListener("click", enterTheater);
       hudExit.addEventListener("click", exitTheater);
       hudReset.addEventListener("click", sendReset);
-      hudAudio.addEventListener("click", () => setVideoInteractive(!videoInteractive));
+      hudAudio.addEventListener("click", () => {
+        if (activeVideoSource === "scrcpy") {
+          audioMuted = !audioMuted;
+          if (audioCtx && audioCtx.state === "suspended" && !audioMuted) {
+            audioCtx.resume().catch(() => {});
+          }
+          if (audioGain) audioGain.gain.value = audioMuted ? 0 : 1;
+          syncAudioHud();
+        } else {
+          setVideoInteractive(!videoInteractive);
+        }
+      });
       hudCollapse.addEventListener("click", () => theaterHud.classList.toggle("collapsed"));
       document.addEventListener("fullscreenchange", () => {
         if (theaterActive && enteredFullscreen && !document.fullscreenElement) {

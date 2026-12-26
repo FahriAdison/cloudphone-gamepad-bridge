@@ -10,6 +10,7 @@ import re
 import secrets
 import socket
 import string
+import struct
 import subprocess
 import time
 from pathlib import Path
@@ -1079,57 +1080,9 @@ def ensure_scrcpy_server(serial: str) -> bool:
         return False
 
 
-class AnnexBParser:
-    """Incremental H.264 Annex-B NAL unit splitter with SPS/PPS caching."""
-
-    def __init__(self) -> None:
-        self._buf = bytearray()
-        self.sps: bytes | None = None
-        self.pps: bytes | None = None
-
-    @staticmethod
-    def _find_start_code(buf: bytearray, start: int = 0) -> tuple[int, int]:
-        n = len(buf)
-        i = start
-        while i + 3 <= n:
-            if buf[i] == 0 and buf[i + 1] == 0:
-                if buf[i + 2] == 1:
-                    return i, 3
-                if i + 4 <= n and buf[i + 2] == 0 and buf[i + 3] == 1:
-                    return i, 4
-            i += 1
-        return -1, 0
-
-    def feed(self, chunk: bytes) -> list[tuple[int, bytes]]:
-        self._buf.extend(chunk)
-        out: list[tuple[int, bytes]] = []
-
-        first_pos, first_len = self._find_start_code(self._buf, 0)
-        if first_pos < 0:
-            if len(self._buf) > 4:
-                del self._buf[:-4]
-            return out
-        if first_pos > 0:
-            del self._buf[:first_pos]
-            first_len = 4 if self._buf[:4] == b"\x00\x00\x00\x01" else 3
-
-        while True:
-            next_pos, next_len = self._find_start_code(self._buf, first_len)
-            if next_pos < 0:
-                break
-            nal_body = bytes(self._buf[first_len:next_pos])
-            del self._buf[:next_pos]
-            first_len = next_len
-            if not nal_body:
-                continue
-            nal_type = nal_body[0] & 0x1F
-            full_nal = b"\x00\x00\x00\x01" + nal_body
-            if nal_type == 7:
-                self.sps = full_nal
-            elif nal_type == 8:
-                self.pps = full_nal
-            out.append((nal_type, full_nal))
-        return out
+async def _read_exact(reader: asyncio.StreamReader, n: int) -> bytes:
+    """Read exactly n bytes from an asyncio StreamReader."""
+    return await reader.readexactly(n)
 
 
 def _pick_free_port() -> int:
@@ -1139,7 +1092,22 @@ def _pick_free_port() -> int:
 
 
 class ScrcpyVideoStreamer:
-    """On-demand scrcpy-server H.264 Annex-B streamer over WebSocket."""
+    """On-demand framed scrcpy-server H.264 (HW) + Opus audio streamer over WebSocket.
+
+    Wire format (server -> browser binary messages):
+      0x00 + payload : H.264 delta frame (P-frame, Annex-B)
+      0x01 + payload : H.264 keyframe (SPS+PPS+[SEI]+IDR, Annex-B)
+      0x02 + payload : Opus audio packet (48kHz stereo, 20ms)
+      0x03 + payload : OpusHead configuration header (19 bytes)
+    """
+
+    PKT_VIDEO_DELTA = 0
+    PKT_VIDEO_KEY = 1
+    PKT_AUDIO_DATA = 2
+    PKT_AUDIO_CONFIG = 3
+
+    FLAG_CONFIG = 1 << 62
+    FLAG_KEY_FRAME = 1 << 61
 
     def __init__(self, serial: str) -> None:
         self.serial = serial
@@ -1176,64 +1144,192 @@ class ScrcpyVideoStreamer:
         ws: web.WebSocketResponse,
         max_size: int = 1280,
         fps: int = 60,
-        bitrate: int = 4_000_000,
+        bitrate: int = 6_000_000,
+        enable_audio: bool = True,
     ) -> None:
         if not await asyncio.to_thread(ensure_scrcpy_server, self.serial):
             await ws.close(code=1011, message=b"scrcpy-server unavailable")
             return
 
         self.active = True
-        frame_queue: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(maxsize=4)
+        video_queue: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(maxsize=12)
+        audio_queue: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(maxsize=30)
+        data_ready = asyncio.Event()
         stop_evt = asyncio.Event()
         awaiting_keyframe = True
+        audio_enabled = enable_audio
 
-        def enqueue_frame(is_key: int, payload: bytes) -> None:
+        def enqueue_video(is_key: int, payload: bytes) -> None:
             nonlocal awaiting_keyframe
+            if not payload:
+                return
             if is_key:
-                # Drain stale queued frames so decoder snaps straight to fresh keyframe
-                while not frame_queue.empty():
+                # Drain stale queued frames so decoder snaps straight to fresh IDR
+                while not video_queue.empty():
                     with contextlib.suppress(asyncio.QueueEmpty):
-                        frame_queue.get_nowait()
+                        video_queue.get_nowait()
                 awaiting_keyframe = False
                 with contextlib.suppress(asyncio.QueueFull):
-                    frame_queue.put_nowait((1, payload))
+                    video_queue.put_nowait((self.PKT_VIDEO_KEY, payload))
+                data_ready.set()
                 return
             if awaiting_keyframe:
                 return
-            if frame_queue.full():
-                # Drop backlogged delta frames and wait cleanly for next IDR (1s max)
-                while not frame_queue.empty():
+            if video_queue.full():
+                # Strict GOP integrity: drop backlog and skip ALL deltas until next IDR
+                while not video_queue.empty():
                     with contextlib.suppress(asyncio.QueueEmpty):
-                        frame_queue.get_nowait()
+                        video_queue.get_nowait()
                 awaiting_keyframe = True
                 return
+            try:
+                video_queue.put_nowait((self.PKT_VIDEO_DELTA, payload))
+                data_ready.set()
+            except asyncio.QueueFull:
+                while not video_queue.empty():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        video_queue.get_nowait()
+                awaiting_keyframe = True
+
+        def enqueue_audio(pkt_type: int, payload: bytes) -> None:
+            if not payload:
+                return
+            if pkt_type == self.PKT_AUDIO_CONFIG:
+                while not audio_queue.empty():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        audio_queue.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    audio_queue.put_nowait((pkt_type, payload))
+                data_ready.set()
+                return
+            if audio_queue.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    audio_queue.get_nowait()
             with contextlib.suppress(asyncio.QueueFull):
-                frame_queue.put_nowait((0, payload))
+                audio_queue.put_nowait((pkt_type, payload))
+            data_ready.set()
 
         async def sender_loop() -> None:
+            nonlocal awaiting_keyframe
             while not stop_evt.is_set() and not ws.closed:
-                try:
-                    is_key, payload = await asyncio.wait_for(frame_queue.get(), timeout=0.5)
-                except asyncio.TimeoutError:
+                if audio_queue.empty() and video_queue.empty():
+                    data_ready.clear()
+                    if audio_queue.empty() and video_queue.empty():
+                        try:
+                            await asyncio.wait_for(data_ready.wait(), timeout=0.5)
+                        except asyncio.TimeoutError:
+                            continue
+
+                # Prioritize tiny 20ms audio packets so audio never stalls behind keyframes
+                sent_any = False
+                while not audio_queue.empty() and not stop_evt.is_set() and not ws.closed:
+                    try:
+                        pkt_type, payload = audio_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    sent_any = True
+                    packet = bytes((pkt_type,)) + payload
+                    try:
+                        await asyncio.wait_for(ws.send_bytes(packet), timeout=1.5)
+                    except Exception:
+                        stop_evt.set()
+                        return
+
+                if not video_queue.empty() and not stop_evt.is_set() and not ws.closed:
+                    try:
+                        pkt_type, payload = video_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        continue
+                    sent_any = True
+                    packet = bytes((pkt_type,)) + payload
+                    try:
+                        await asyncio.wait_for(ws.send_bytes(packet), timeout=1.5)
+                    except Exception:
+                        awaiting_keyframe = True
+                        stop_evt.set()
+                        return
+
+                if not sent_any:
+                    await asyncio.sleep(0)
+
+        async def _close_writer(w: asyncio.StreamWriter | None) -> None:
+            if w is not None:
+                w.close()
+                with contextlib.suppress(Exception):
+                    await w.wait_closed()
+
+        async def read_video_stream(reader: asyncio.StreamReader) -> None:
+            nonlocal awaiting_keyframe
+            meta_head = await asyncio.wait_for(_read_exact(reader, 12), timeout=4.0)
+            codec_id, word1, word2 = struct.unpack(">4sII", meta_head)
+            if codec_id != b"h264":
+                raise RuntimeError(f"Unexpected video codec header: {codec_id!r}")
+            # scrcpy-server 5.2 (Redfinger) inserts a 4-byte flags word (0x80000000) before WxH
+            if word1 & 0x80000000:
+                extra = await asyncio.wait_for(_read_exact(reader, 4), timeout=2.0)
+                vw = word2
+                vh = struct.unpack(">I", extra)[0]
+            else:
+                vw, vh = word1, word2
+            log(f"VIDEO stream ready: h264 {vw}x{vh}")
+
+            cached_config: bytes | None = None
+            awaiting_keyframe = True
+            while not stop_evt.is_set() and not ws.closed:
+                hdr = await asyncio.wait_for(_read_exact(reader, 12), timeout=6.0)
+                pts_flags, size = struct.unpack(">QI", hdr)
+                if size == 0:
                     continue
-                packet = (b"\x01" if is_key else b"\x00") + payload
-                try:
-                    await asyncio.wait_for(ws.send_bytes(packet), timeout=1.5)
-                except Exception:
-                    stop_evt.set()
-                    break
+                if size > 8 * 1024 * 1024:
+                    raise RuntimeError(f"Invalid video packet size: {size}")
+                payload = await asyncio.wait_for(_read_exact(reader, size), timeout=5.0)
+                if pts_flags & self.FLAG_CONFIG:
+                    cached_config = payload
+                    continue
+                is_key = bool(pts_flags & self.FLAG_KEY_FRAME)
+                if not is_key and len(payload) >= 5:
+                    # Fallback check for Annex-B IDR/SPS start NAL if flag differs
+                    nt = payload[4] & 0x1F if payload[:4] == b"\x00\x00\x00\x01" else -1
+                    if nt in (5, 7):
+                        is_key = True
+                if is_key:
+                    has_sps = payload.startswith(b"\x00\x00\x00\x01\x67") or payload.startswith(b"\x00\x00\x01\x67")
+                    if cached_config and not has_sps:
+                        enqueue_video(1, cached_config + payload)
+                    else:
+                        enqueue_video(1, payload)
+                else:
+                    enqueue_video(0, payload)
+
+        async def read_audio_stream(reader: asyncio.StreamReader) -> None:
+            codec_id = await asyncio.wait_for(_read_exact(reader, 4), timeout=4.0)
+            if codec_id != b"opus":
+                raise RuntimeError(f"Unexpected audio codec header: {codec_id!r}")
+            log("AUDIO stream ready: opus 48kHz stereo")
+            while not stop_evt.is_set() and not ws.closed:
+                hdr = await asyncio.wait_for(_read_exact(reader, 12), timeout=5.0)
+                pts_flags, size = struct.unpack(">QI", hdr)
+                if size == 0:
+                    continue
+                if size > 65536:
+                    raise RuntimeError(f"Invalid audio packet size: {size}")
+                payload = await asyncio.wait_for(_read_exact(reader, size), timeout=4.0)
+                if (pts_flags & self.FLAG_CONFIG) or payload.startswith(b"OpusHead"):
+                    enqueue_audio(self.PKT_AUDIO_CONFIG, payload)
+                else:
+                    enqueue_audio(self.PKT_AUDIO_DATA, payload)
 
         async def producer_loop() -> None:
-            nonlocal awaiting_keyframe
+            nonlocal awaiting_keyframe, audio_enabled
             while not stop_evt.is_set() and not ws.closed:
                 scid = f"{secrets.randbelow(0x7fffffff):08x}"
                 port = _pick_free_port()
                 proc: asyncio.subprocess.Process | None = None
-                reader: asyncio.StreamReader | None = None
-                writer: asyncio.StreamWriter | None = None
+                v_writer: asyncio.StreamWriter | None = None
+                a_writer: asyncio.StreamWriter | None = None
                 stderr_task: asyncio.Task | None = None
                 stdout_task: asyncio.Task | None = None
-                parser = AnnexBParser()
+                audio_task: asyncio.Task | None = None
                 awaiting_keyframe = True
 
                 try:
@@ -1249,9 +1345,12 @@ class ScrcpyVideoStreamer:
                     scrcpy_cmd = (
                         f"CLASSPATH={SCRCPY_REMOTE} app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} "
                         f"scid={scid} tunnel_forward=true cleanup=false "
-                        f"video_codec=h264 audio=false control=false raw_stream=true "
+                        f"video=true video_codec=h264 control=false raw_stream=false "
+                        f"send_device_meta=false send_frame_meta=true send_dummy_byte=true "
+                        f"audio={'true' if audio_enabled else 'false'} "
+                        f"{'audio_source=output audio_codec=opus ' if audio_enabled else ''}"
                         f"max_size={max_size} max_fps={fps} video_bit_rate={bitrate} "
-                        f"video_codec_options=i-frame-interval=1 log_level=info"
+                        f"video_codec_options=i-frame-interval=2 log_level=debug"
                     )
                     proc = await asyncio.create_subprocess_exec(
                         "adb", "-s", self.serial, "shell", scrcpy_cmd,
@@ -1267,16 +1366,25 @@ class ScrcpyVideoStreamer:
                             if not line:
                                 break
                             txt = line.decode("utf-8", errors="replace").rstrip()
-                            if txt and ("ERROR" in txt or "Device:" in txt or "encoder" in txt.lower()):
+                            if txt and (
+                                "ERROR" in txt
+                                or "Device:" in txt
+                                or "encoder" in txt.lower()
+                                or "i-frame-interval" in txt
+                                or "audio" in txt.lower()
+                            ):
                                 log(f"{tag}: {txt}")
 
                     stdout_task = asyncio.create_task(drain_log(proc.stdout, "scrcpy:out"))
                     stderr_task = asyncio.create_task(drain_log(proc.stderr, "scrcpy:err"))
-                    log(f"VIDEO start: {max_size}px {fps}fps {bitrate//1000}kbps (scid={scid})")
+                    log(
+                        f"VIDEO start: {max_size}px {fps}fps {bitrate//1000}kbps "
+                        f"i-frame=2 audio={'opus' if audio_enabled else 'off'} (scid={scid})"
+                    )
 
-                    # Retry connecting until scrcpy-server binds its localabstract socket
+                    # Connect video socket and wait for dummy byte (0x00)
                     deadline = time.monotonic() + 5.0
-                    first_chunk = b""
+                    v_reader: asyncio.StreamReader | None = None
                     while time.monotonic() < deadline and not stop_evt.is_set() and not ws.closed:
                         if proc.returncode is not None:
                             break
@@ -1285,45 +1393,61 @@ class ScrcpyVideoStreamer:
                                 asyncio.open_connection("127.0.0.1", port),
                                 timeout=0.6,
                             )
-                            data = await asyncio.wait_for(r.read(65536), timeout=1.5)
-                            if data:
-                                reader, writer = r, w
-                                first_chunk = data
+                            dummy = await asyncio.wait_for(_read_exact(r, 1), timeout=1.5)
+                            if dummy == b"\x00":
+                                v_reader, v_writer = r, w
                                 break
-                            w.close()
-                            with contextlib.suppress(Exception):
-                                await w.wait_closed()
+                            await _close_writer(w)
                         except Exception:
                             pass
                         await asyncio.sleep(0.12)
 
-                    if reader is None or not first_chunk:
+                    if v_reader is None:
                         log("VIDEO WARN: gagal terima stream dari scrcpy-server, retry...")
                         await asyncio.sleep(0.6)
                         continue
 
-                    # Parse initial chunk + continuous Annex-B stream
-                    chunk = first_chunk
-                    while chunk and not stop_evt.is_set() and not ws.closed:
-                        for nal_type, full_nal in parser.feed(chunk):
-                            if nal_type == 5:
-                                if parser.sps and parser.pps:
-                                    enqueue_frame(1, parser.sps + parser.pps + full_nal)
-                                else:
-                                    enqueue_frame(1, full_nal)
-                            elif nal_type == 1:
-                                enqueue_frame(0, full_nal)
-                        chunk = await asyncio.wait_for(reader.read(65536), timeout=5.0)
+                    # Connect optional audio socket immediately after video socket
+                    a_reader: asyncio.StreamReader | None = None
+                    if audio_enabled:
+                        try:
+                            ar, aw = await asyncio.wait_for(
+                                asyncio.open_connection("127.0.0.1", port),
+                                timeout=2.0,
+                            )
+                            a_reader, a_writer = ar, aw
+                        except Exception as exc:
+                            log(f"AUDIO WARN: gagal konek socket audio ({exc}), fallback video-only")
+                            audio_enabled = False
+
+                    async def audio_runner() -> None:
+                        nonlocal audio_enabled
+                        if a_reader is None:
+                            return
+                        try:
+                            await read_audio_stream(a_reader)
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            if not stop_evt.is_set():
+                                log(f"AUDIO WARN: stream audio berhenti ({exc})")
+
+                    if a_reader is not None:
+                        audio_task = asyncio.create_task(audio_runner())
+
+                    await read_video_stream(v_reader)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     if not stop_evt.is_set():
                         log(f"VIDEO stream reset ({exc})")
                 finally:
-                    if writer is not None:
-                        writer.close()
-                        with contextlib.suppress(Exception):
-                            await writer.wait_closed()
+                    if audio_task is not None:
+                        audio_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await audio_task
+                    await _close_writer(a_writer)
+                    await _close_writer(v_writer)
                     for t in (stdout_task, stderr_task):
                         if t is not None:
                             t.cancel()
@@ -1340,6 +1464,7 @@ class ScrcpyVideoStreamer:
                     break
         finally:
             stop_evt.set()
+            data_ready.set()
             producer_task.cancel()
             sender_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -1572,7 +1697,8 @@ async def handle_video_ws(request: web.Request) -> web.StreamResponse:
 
     max_size = q_int("max_size", 1280, 640, 1920)
     fps = q_int("fps", 60, 15, 60)
-    bitrate = q_int("bitrate", 4_000_000, 500_000, 8_000_000)
+    bitrate = q_int("bitrate", 6_000_000, 500_000, 12_000_000)
+    enable_audio = request.query.get("audio", "1") not in ("0", "false", "no")
 
     if state.active_video_ws is not None and not state.active_video_ws.closed:
         log("VIDEO WebSocket lama digantikan oleh koneksi baru")
@@ -1581,9 +1707,18 @@ async def handle_video_ws(request: web.Request) -> web.StreamResponse:
     ws = web.WebSocketResponse(heartbeat=8.0, max_msg_size=65536)
     await ws.prepare(request)
     state.active_video_ws = ws
-    log(f"VIDEO WebSocket terhubung ({max_size}px {fps}fps {bitrate//1000}kbps)")
+    log(
+        f"VIDEO WebSocket terhubung ({max_size}px {fps}fps {bitrate//1000}kbps "
+        f"audio={'on' if enable_audio else 'off'})"
+    )
     try:
-        await state.video.stream_to_ws(ws, max_size=max_size, fps=fps, bitrate=bitrate)
+        await state.video.stream_to_ws(
+            ws,
+            max_size=max_size,
+            fps=fps,
+            bitrate=bitrate,
+            enable_audio=enable_audio,
+        )
     finally:
         if state.active_video_ws is ws:
             state.active_video_ws = None
