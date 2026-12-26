@@ -502,9 +502,10 @@
         </select>
         <div id="scrcpyOptions" class="row" style="gap:6px">
           <select id="scrcpyPreset" class="profile-select" aria-label="Preset Video scrcpy">
-            <option value="1280x60x6000000">720p 60fps (6 Mbps) — Default</option>
-            <option value="1280x60x4000000">720p 60fps (4 Mbps)</option>
-            <option value="960x60x3000000">540p 60fps (3 Mbps)</option>
+            <option value="1280x30x4500000" selected>720p 30fps Tajam (4.5 Mbps — Default / Redfinger 4G)</option>
+            <option value="1280x30x2500000">720p 30fps Hemat Kuota (2.5 Mbps)</option>
+            <option value="1280x60x6000000">720p 60fps (6 Mbps — Layar 60Hz / Wi-Fi)</option>
+            <option value="960x60x3500000">540p 60fps (3.5 Mbps — Layar 60Hz)</option>
           </select>
         </div>
         <div id="vdoOptions" style="display:none;flex-direction:column;gap:6px">
@@ -900,14 +901,15 @@
             if (bytes[i + 2] === 1) off = i + 3;
             else if (bytes[i + 2] === 0 && bytes[i + 3] === 1) off = i + 4;
             if (off > 0 && (bytes[off] & 0x1f) === 7 && off + 3 < bytes.length) {
-              const p = bytes[off + 1].toString(16).padStart(2, "0");
-              const c = bytes[off + 2].toString(16).padStart(2, "0");
-              const l = bytes[off + 3].toString(16).padStart(2, "0");
+              // Supports Baseline (0x42), Main (0x4D), High (0x64) -> avc1.PPCCLL
+              const p = bytes[off + 1].toString(16).padStart(2, "0").toUpperCase();
+              const c = bytes[off + 2].toString(16).padStart(2, "0").toUpperCase();
+              const l = bytes[off + 3].toString(16).padStart(2, "0").toUpperCase();
               return `avc1.${p}${c}${l}`;
             }
           }
         }
-        return "avc1.42C020";
+        return "avc1.640020";
       }
 
       function syncAudioHud() {

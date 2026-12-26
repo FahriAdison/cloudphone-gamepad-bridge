@@ -1143,8 +1143,8 @@ class ScrcpyVideoStreamer:
         self,
         ws: web.WebSocketResponse,
         max_size: int = 1280,
-        fps: int = 60,
-        bitrate: int = 6_000_000,
+        fps: int = 30,
+        bitrate: int = 4_500_000,
         enable_audio: bool = True,
     ) -> None:
         if not await asyncio.to_thread(ensure_scrcpy_server, self.serial):
@@ -1152,12 +1152,32 @@ class ScrcpyVideoStreamer:
             return
 
         self.active = True
-        video_queue: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(maxsize=12)
+        video_queue: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(maxsize=18)
         audio_queue: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(maxsize=30)
         data_ready = asyncio.Event()
         stop_evt = asyncio.Event()
         awaiting_keyframe = True
         audio_enabled = enable_audio
+        use_high_profile = True
+        drop_count = 0
+        last_drop_log = 0.0
+
+        def _record_gop_drop(reason: str) -> None:
+            nonlocal awaiting_keyframe, drop_count, last_drop_log
+            dropped = 0
+            while not video_queue.empty():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    video_queue.get_nowait()
+                    dropped += 1
+            awaiting_keyframe = True
+            drop_count += 1
+            now = time.monotonic()
+            if now - last_drop_log >= 1.5:
+                last_drop_log = now
+                log(
+                    f"VIDEO DROP ({reason}): buang {dropped} frame backlog, "
+                    f"tunggu IDR berikutnya (total drop={drop_count})"
+                )
 
         def enqueue_video(is_key: int, payload: bytes) -> None:
             nonlocal awaiting_keyframe
@@ -1177,19 +1197,13 @@ class ScrcpyVideoStreamer:
                 return
             if video_queue.full():
                 # Strict GOP integrity: drop backlog and skip ALL deltas until next IDR
-                while not video_queue.empty():
-                    with contextlib.suppress(asyncio.QueueEmpty):
-                        video_queue.get_nowait()
-                awaiting_keyframe = True
+                _record_gop_drop("queue_full")
                 return
             try:
                 video_queue.put_nowait((self.PKT_VIDEO_DELTA, payload))
                 data_ready.set()
             except asyncio.QueueFull:
-                while not video_queue.empty():
-                    with contextlib.suppress(asyncio.QueueEmpty):
-                        video_queue.get_nowait()
-                awaiting_keyframe = True
+                _record_gop_drop("queue_full")
 
         def enqueue_audio(pkt_type: int, payload: bytes) -> None:
             if not payload:
@@ -1320,7 +1334,7 @@ class ScrcpyVideoStreamer:
                     enqueue_audio(self.PKT_AUDIO_DATA, payload)
 
         async def producer_loop() -> None:
-            nonlocal awaiting_keyframe, audio_enabled
+            nonlocal awaiting_keyframe, audio_enabled, use_high_profile
             while not stop_evt.is_set() and not ws.closed:
                 scid = f"{secrets.randbelow(0x7fffffff):08x}"
                 port = _pick_free_port()
@@ -1341,7 +1355,13 @@ class ScrcpyVideoStreamer:
                     )
                     await asyncio.wait_for(fwd.wait(), timeout=3.0)
 
-                    # Use default HW encoder (c2.rk.avc.encoder on Redfinger); cleanup=false preserves jar
+                    # Use default HW encoder (c2.rk.avc.encoder on Redfinger); High Profile (8)
+                    # delivers sharper motion compression with automatic safe fallback if rejected.
+                    codec_opts = (
+                        "i-frame-interval=2,profile=8,repeat-previous-frame-after=100000"
+                        if use_high_profile
+                        else "i-frame-interval=2,repeat-previous-frame-after=100000"
+                    )
                     scrcpy_cmd = (
                         f"CLASSPATH={SCRCPY_REMOTE} app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} "
                         f"scid={scid} tunnel_forward=true cleanup=false "
@@ -1350,7 +1370,7 @@ class ScrcpyVideoStreamer:
                         f"audio={'true' if audio_enabled else 'false'} "
                         f"{'audio_source=output audio_codec=opus ' if audio_enabled else ''}"
                         f"max_size={max_size} max_fps={fps} video_bit_rate={bitrate} "
-                        f"video_codec_options=i-frame-interval=2 log_level=debug"
+                        f"video_codec_options={codec_opts} log_level=debug"
                     )
                     proc = await asyncio.create_subprocess_exec(
                         "adb", "-s", self.serial, "shell", scrcpy_cmd,
@@ -1370,7 +1390,9 @@ class ScrcpyVideoStreamer:
                                 "ERROR" in txt
                                 or "Device:" in txt
                                 or "encoder" in txt.lower()
+                                or "codec option" in txt.lower()
                                 or "i-frame-interval" in txt
+                                or "profile" in txt.lower()
                                 or "audio" in txt.lower()
                             ):
                                 log(f"{tag}: {txt}")
@@ -1379,7 +1401,7 @@ class ScrcpyVideoStreamer:
                     stderr_task = asyncio.create_task(drain_log(proc.stderr, "scrcpy:err"))
                     log(
                         f"VIDEO start: {max_size}px {fps}fps {bitrate//1000}kbps "
-                        f"i-frame=2 audio={'opus' if audio_enabled else 'off'} (scid={scid})"
+                        f"opts={codec_opts} audio={'opus' if audio_enabled else 'off'} (scid={scid})"
                     )
 
                     # Connect video socket and wait for dummy byte (0x00)
@@ -1403,7 +1425,11 @@ class ScrcpyVideoStreamer:
                         await asyncio.sleep(0.12)
 
                     if v_reader is None:
-                        log("VIDEO WARN: gagal terima stream dari scrcpy-server, retry...")
+                        if use_high_profile:
+                            use_high_profile = False
+                            log("VIDEO WARN: gagal terima stream dengan High Profile (profile=8), fallback default...")
+                        else:
+                            log("VIDEO WARN: gagal terima stream dari scrcpy-server, retry...")
                         await asyncio.sleep(0.6)
                         continue
 
@@ -1696,8 +1722,8 @@ async def handle_video_ws(request: web.Request) -> web.StreamResponse:
         return max(lo, min(hi, val))
 
     max_size = q_int("max_size", 1280, 640, 1920)
-    fps = q_int("fps", 60, 15, 60)
-    bitrate = q_int("bitrate", 6_000_000, 500_000, 12_000_000)
+    fps = q_int("fps", 30, 15, 60)
+    bitrate = q_int("bitrate", 4_500_000, 500_000, 12_000_000)
     enable_audio = request.query.get("audio", "1") not in ("0", "false", "no")
 
     if state.active_video_ws is not None and not state.active_video_ws.closed:
