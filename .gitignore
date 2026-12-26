@@ -2,6 +2,8 @@
 __pycache__/
 *.log
 *.png
+!profiles/*/icon.png
+!profiles/*/icon.webp
 *.jpg
 *.class
 *.dex

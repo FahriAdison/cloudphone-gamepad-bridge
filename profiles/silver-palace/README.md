@@ -1,4 +1,4 @@
-# Silver Palace — Gamepad Profile
+# <img src="icon.png" width="48" height="48" alt="Silver Palace" /> Silver Palace — Gamepad Profile
 
 Verified hybrid controller profile for **Silver Palace** (Android, landscape).
 
