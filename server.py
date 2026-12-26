@@ -8,6 +8,7 @@ import math
 import os
 import re
 import secrets
+import socket
 import string
 import subprocess
 import time
@@ -24,6 +25,10 @@ DEX_REMOTE = "/data/local/tmp/gp_daemon.dex"
 INDEX_HTML = BASE_DIR / "index.html"
 SETTINGS_FILE = BASE_DIR / "settings.json"
 DEFAULT_PROFILE = "silver-palace"
+
+SCRCPY_LOCAL = Path(os.environ.get("GP_SCRCPY_SERVER", "/root/.local/share/scrcpy/scrcpy-server"))
+SCRCPY_REMOTE = "/data/local/tmp/scrcpy-server.jar"
+SCRCPY_VERSION = os.environ.get("GP_SCRCPY_VERSION", "5.2")
 
 APP_VERSION = "hybrid-v5"
 PIN_ALPHABET = string.ascii_uppercase + string.digits
@@ -1045,10 +1050,312 @@ class DaemonManager:
             task.cancel()
 
 
+def ensure_scrcpy_server(serial: str) -> bool:
+    try:
+        chk = subprocess.run(
+            ["adb", "-s", serial, "shell", "test", "-f", SCRCPY_REMOTE],
+            capture_output=True,
+            timeout=5,
+        )
+        if chk.returncode == 0:
+            return True
+    except Exception:
+        pass
+    if not SCRCPY_LOCAL.is_file():
+        log(f"WARN: scrcpy-server lokal tidak ditemukan di {SCRCPY_LOCAL}")
+        return False
+    try:
+        res = subprocess.run(
+            ["adb", "-s", serial, "push", str(SCRCPY_LOCAL), SCRCPY_REMOTE],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        log(f"scrcpy-server pushed ke {serial}:{SCRCPY_REMOTE} ({res.stdout.strip()})")
+        return True
+    except Exception as exc:
+        log(f"WARN: gagal push scrcpy-server ({exc})")
+        return False
+
+
+class AnnexBParser:
+    """Incremental H.264 Annex-B NAL unit splitter with SPS/PPS caching."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self.sps: bytes | None = None
+        self.pps: bytes | None = None
+
+    @staticmethod
+    def _find_start_code(buf: bytearray, start: int = 0) -> tuple[int, int]:
+        n = len(buf)
+        i = start
+        while i + 3 <= n:
+            if buf[i] == 0 and buf[i + 1] == 0:
+                if buf[i + 2] == 1:
+                    return i, 3
+                if i + 4 <= n and buf[i + 2] == 0 and buf[i + 3] == 1:
+                    return i, 4
+            i += 1
+        return -1, 0
+
+    def feed(self, chunk: bytes) -> list[tuple[int, bytes]]:
+        self._buf.extend(chunk)
+        out: list[tuple[int, bytes]] = []
+
+        first_pos, first_len = self._find_start_code(self._buf, 0)
+        if first_pos < 0:
+            if len(self._buf) > 4:
+                del self._buf[:-4]
+            return out
+        if first_pos > 0:
+            del self._buf[:first_pos]
+            first_len = 4 if self._buf[:4] == b"\x00\x00\x00\x01" else 3
+
+        while True:
+            next_pos, next_len = self._find_start_code(self._buf, first_len)
+            if next_pos < 0:
+                break
+            nal_body = bytes(self._buf[first_len:next_pos])
+            del self._buf[:next_pos]
+            first_len = next_len
+            if not nal_body:
+                continue
+            nal_type = nal_body[0] & 0x1F
+            full_nal = b"\x00\x00\x00\x01" + nal_body
+            if nal_type == 7:
+                self.sps = full_nal
+            elif nal_type == 8:
+                self.pps = full_nal
+            out.append((nal_type, full_nal))
+        return out
+
+
+def _pick_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class ScrcpyVideoStreamer:
+    """On-demand scrcpy-server H.264 Annex-B streamer over WebSocket."""
+
+    def __init__(self, serial: str) -> None:
+        self.serial = serial
+        self.active = False
+
+    async def _stop_remote_scrcpy(self, proc: asyncio.subprocess.Process | None, port: int | None) -> None:
+        if proc is not None and proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.5)
+            except Exception:
+                proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+        # Ensure remote app_process exits cleanly immediately
+        with contextlib.suppress(Exception):
+            kill_p = await asyncio.create_subprocess_exec(
+                "adb", "-s", self.serial, "shell", "pkill -f '[c]om.genymobile.scrcpy.Server'",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(kill_p.wait(), timeout=2.0)
+        if port is not None:
+            with contextlib.suppress(Exception):
+                fwd_rm = await asyncio.create_subprocess_exec(
+                    "adb", "-s", self.serial, "forward", "--remove", f"tcp:{port}",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(fwd_rm.wait(), timeout=2.0)
+
+    async def stream_to_ws(
+        self,
+        ws: web.WebSocketResponse,
+        max_size: int = 1280,
+        fps: int = 60,
+        bitrate: int = 4_000_000,
+    ) -> None:
+        if not await asyncio.to_thread(ensure_scrcpy_server, self.serial):
+            await ws.close(code=1011, message=b"scrcpy-server unavailable")
+            return
+
+        self.active = True
+        frame_queue: asyncio.Queue[tuple[int, bytes]] = asyncio.Queue(maxsize=4)
+        stop_evt = asyncio.Event()
+        awaiting_keyframe = True
+
+        def enqueue_frame(is_key: int, payload: bytes) -> None:
+            nonlocal awaiting_keyframe
+            if is_key:
+                # Drain stale queued frames so decoder snaps straight to fresh keyframe
+                while not frame_queue.empty():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        frame_queue.get_nowait()
+                awaiting_keyframe = False
+                with contextlib.suppress(asyncio.QueueFull):
+                    frame_queue.put_nowait((1, payload))
+                return
+            if awaiting_keyframe:
+                return
+            if frame_queue.full():
+                # Drop backlogged delta frames and wait cleanly for next IDR (1s max)
+                while not frame_queue.empty():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        frame_queue.get_nowait()
+                awaiting_keyframe = True
+                return
+            with contextlib.suppress(asyncio.QueueFull):
+                frame_queue.put_nowait((0, payload))
+
+        async def sender_loop() -> None:
+            while not stop_evt.is_set() and not ws.closed:
+                try:
+                    is_key, payload = await asyncio.wait_for(frame_queue.get(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    continue
+                packet = (b"\x01" if is_key else b"\x00") + payload
+                try:
+                    await asyncio.wait_for(ws.send_bytes(packet), timeout=1.5)
+                except Exception:
+                    stop_evt.set()
+                    break
+
+        async def producer_loop() -> None:
+            nonlocal awaiting_keyframe
+            while not stop_evt.is_set() and not ws.closed:
+                scid = f"{secrets.randbelow(0x7fffffff):08x}"
+                port = _pick_free_port()
+                proc: asyncio.subprocess.Process | None = None
+                reader: asyncio.StreamReader | None = None
+                writer: asyncio.StreamWriter | None = None
+                stderr_task: asyncio.Task | None = None
+                stdout_task: asyncio.Task | None = None
+                parser = AnnexBParser()
+                awaiting_keyframe = True
+
+                try:
+                    fwd = await asyncio.create_subprocess_exec(
+                        "adb", "-s", self.serial, "forward",
+                        f"tcp:{port}", f"localabstract:scrcpy_{scid}",
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await asyncio.wait_for(fwd.wait(), timeout=3.0)
+
+                    # Use default HW encoder (c2.rk.avc.encoder on Redfinger); cleanup=false preserves jar
+                    scrcpy_cmd = (
+                        f"CLASSPATH={SCRCPY_REMOTE} app_process / com.genymobile.scrcpy.Server {SCRCPY_VERSION} "
+                        f"scid={scid} tunnel_forward=true cleanup=false "
+                        f"video_codec=h264 audio=false control=false raw_stream=true "
+                        f"max_size={max_size} max_fps={fps} video_bit_rate={bitrate} "
+                        f"video_codec_options=i-frame-interval=1 log_level=info"
+                    )
+                    proc = await asyncio.create_subprocess_exec(
+                        "adb", "-s", self.serial, "shell", scrcpy_cmd,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+
+                    async def drain_log(stream: asyncio.StreamReader | None, tag: str) -> None:
+                        if stream is None:
+                            return
+                        while True:
+                            line = await stream.readline()
+                            if not line:
+                                break
+                            txt = line.decode("utf-8", errors="replace").rstrip()
+                            if txt and ("ERROR" in txt or "Device:" in txt or "encoder" in txt.lower()):
+                                log(f"{tag}: {txt}")
+
+                    stdout_task = asyncio.create_task(drain_log(proc.stdout, "scrcpy:out"))
+                    stderr_task = asyncio.create_task(drain_log(proc.stderr, "scrcpy:err"))
+                    log(f"VIDEO start: {max_size}px {fps}fps {bitrate//1000}kbps (scid={scid})")
+
+                    # Retry connecting until scrcpy-server binds its localabstract socket
+                    deadline = time.monotonic() + 5.0
+                    first_chunk = b""
+                    while time.monotonic() < deadline and not stop_evt.is_set() and not ws.closed:
+                        if proc.returncode is not None:
+                            break
+                        try:
+                            r, w = await asyncio.wait_for(
+                                asyncio.open_connection("127.0.0.1", port),
+                                timeout=0.6,
+                            )
+                            data = await asyncio.wait_for(r.read(65536), timeout=1.5)
+                            if data:
+                                reader, writer = r, w
+                                first_chunk = data
+                                break
+                            w.close()
+                            with contextlib.suppress(Exception):
+                                await w.wait_closed()
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.12)
+
+                    if reader is None or not first_chunk:
+                        log("VIDEO WARN: gagal terima stream dari scrcpy-server, retry...")
+                        await asyncio.sleep(0.6)
+                        continue
+
+                    # Parse initial chunk + continuous Annex-B stream
+                    chunk = first_chunk
+                    while chunk and not stop_evt.is_set() and not ws.closed:
+                        for nal_type, full_nal in parser.feed(chunk):
+                            if nal_type == 5:
+                                if parser.sps and parser.pps:
+                                    enqueue_frame(1, parser.sps + parser.pps + full_nal)
+                                else:
+                                    enqueue_frame(1, full_nal)
+                            elif nal_type == 1:
+                                enqueue_frame(0, full_nal)
+                        chunk = await asyncio.wait_for(reader.read(65536), timeout=5.0)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if not stop_evt.is_set():
+                        log(f"VIDEO stream reset ({exc})")
+                finally:
+                    if writer is not None:
+                        writer.close()
+                        with contextlib.suppress(Exception):
+                            await writer.wait_closed()
+                    for t in (stdout_task, stderr_task):
+                        if t is not None:
+                            t.cancel()
+                    await self._stop_remote_scrcpy(proc, port)
+
+                if not stop_evt.is_set() and not ws.closed:
+                    await asyncio.sleep(0.4)
+
+        sender_task = asyncio.create_task(sender_loop())
+        producer_task = asyncio.create_task(producer_loop())
+        try:
+            async for msg in ws:
+                if msg.type in (WSMsgType.CLOSE, WSMsgType.ERROR):
+                    break
+        finally:
+            stop_evt.set()
+            producer_task.cancel()
+            sender_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await producer_task
+            with contextlib.suppress(asyncio.CancelledError):
+                await sender_task
+            self.active = False
+            log("VIDEO stopped (client disconnected)")
+
+
 class BridgeState:
-    def __init__(self, daemon: DaemonManager) -> None:
+    def __init__(self, daemon: DaemonManager, video: ScrcpyVideoStreamer | None = None) -> None:
         self.daemon = daemon
+        self.video = video
         self.active_ws: web.WebSocketResponse | None = None
+        self.active_video_ws: web.WebSocketResponse | None = None
 
 
 async def handle_index(_request: web.Request) -> web.Response:
@@ -1087,6 +1394,7 @@ async def handle_healthz(request: web.Request) -> web.Response:
         "profile": state.daemon.profile_name,
         "mouse_mode": state.daemon.mouse_mode,
         "daemon": state.daemon.alive,
+        "video_streaming": bool(state.video and state.video.active),
         "ws_connected": state.active_ws is not None and not state.active_ws.closed,
         "resolution": state.daemon.mapping.get("resolution", [1280, 720]),
         **numeric_settings,
@@ -1245,6 +1553,43 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
     return ws
 
 
+async def handle_video_ws(request: web.Request) -> web.StreamResponse:
+    if not is_authorized(request):
+        log(f"VIDEO WebSocket ditolak (token invalid) dari {request.remote}")
+        return web.Response(status=403, text="Forbidden: token salah atau tidak ada")
+
+    state: BridgeState = request.app["state"]
+    if state.video is None:
+        return web.Response(status=503, text="Video streamer unavailable")
+
+    def q_int(name: str, default: int, lo: int, hi: int) -> int:
+        raw = request.query.get(name, "")
+        try:
+            val = int(raw) if raw else default
+        except ValueError:
+            val = default
+        return max(lo, min(hi, val))
+
+    max_size = q_int("max_size", 1280, 640, 1920)
+    fps = q_int("fps", 60, 15, 60)
+    bitrate = q_int("bitrate", 4_000_000, 500_000, 8_000_000)
+
+    if state.active_video_ws is not None and not state.active_video_ws.closed:
+        log("VIDEO WebSocket lama digantikan oleh koneksi baru")
+        await state.active_video_ws.close(code=4000, message=b"Replaced by new video client")
+
+    ws = web.WebSocketResponse(heartbeat=8.0, max_msg_size=65536)
+    await ws.prepare(request)
+    state.active_video_ws = ws
+    log(f"VIDEO WebSocket terhubung ({max_size}px {fps}fps {bitrate//1000}kbps)")
+    try:
+        await state.video.stream_to_ws(ws, max_size=max_size, fps=fps, bitrate=bitrate)
+    finally:
+        if state.active_video_ws is ws:
+            state.active_video_ws = None
+    return ws
+
+
 async def on_startup(app: web.Application) -> None:
     state: BridgeState = app["state"]
     await state.daemon.start()
@@ -1252,6 +1597,8 @@ async def on_startup(app: web.Application) -> None:
 
 async def on_cleanup(app: web.Application) -> None:
     state: BridgeState = app["state"]
+    if state.active_video_ws is not None and not state.active_video_ws.closed:
+        await state.active_video_ws.close()
     if state.active_ws is not None and not state.active_ws.closed:
         await state.active_ws.close()
     await state.daemon.stop()
@@ -1275,7 +1622,8 @@ def main() -> int:
         settings=settings,
     )
     daemon.target_size = target_size
-    state = BridgeState(daemon)
+    video_streamer = ScrcpyVideoStreamer(serial)
+    state = BridgeState(daemon, video=video_streamer)
 
     app = web.Application()
     app["state"] = state
@@ -1285,6 +1633,7 @@ def main() -> int:
     app.router.add_get("/profiles", handle_profiles)
     app.router.add_post("/switch-profile", handle_switch_profile)
     app.router.add_post("/settings/stream", handle_save_stream)
+    app.router.add_get("/video", handle_video_ws)
     app.router.add_get("/ws", handle_ws)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)

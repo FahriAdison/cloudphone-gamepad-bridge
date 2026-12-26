@@ -47,13 +47,26 @@ GP_MAPPING=/path/to/custom-mapping.json ./start.sh
 
 If an invalid profile name is supplied, `start.sh` / `server.py` exits with a clear error listing all available profiles under `profiles/`.
 
-## Fullscreen Theater Mode (Single-Phone Setup with VDO.Ninja)
+## Fullscreen Theater Mode (Single-Phone Setup)
 
-Play **100% fullscreen in one Chrome tab** without split-screen while keeping gamepad focus locked and the screen awake:
+Play **100% fullscreen in one Chrome tab** without split-screen while keeping gamepad focus locked and the screen awake. Two video sources are supported:
+
+### Option A: Built-in `scrcpy` H.264 Stream via WebCodecs *(Recommended)*
+- Streams directly over the same Cloudflare HTTPS/WSS tunnel via `/video?token=<PIN>` — **no WebRTC NAT issues** and **no `iframe` focus leaks**.
+- Uses Android's **hardware H.264 encoder** (e.g., `c2.rk.avc.encoder` on Redfinger) with `scrcpy-server` running **on-demand** only while a viewer is connected (0% CPU when idle).
+- `server.py` parses Annex-B NAL units, caches SPS/PPS, prepends SPS+PPS on every keyframe, and drops stale delta frames under backpressure to keep latency real-time.
+- `index.html` decodes frames using **HTML5 WebCodecs (`VideoDecoder`, `optimizeForLatency: true`, `prefer-hardware`)** onto a fullscreen `<canvas>` and calls `frame.close()` immediately after draw.
+- Presets:
+  - **`720p 60fps (4 Mbps)`** *(default)* — `max_size=1280, fps=60, bitrate=4000000`
+  - **`540p 60fps (2.5 Mbps)`** — `max_size=960, fps=60, bitrate=2500000`
+  - **`720p 30fps (2.5 Mbps)`** — `max_size=1280, fps=30, bitrate=2500000`
+- The floating HUD pill shows live decoded video **`FPS`**, `WS`/`DMN` status, `GAME`/`MOUSE` badge (+ **`Salin`** coordinates), **Reset**, and **Keluar**.
+
+### Option B: VDO.Ninja Embed *(Optional)*
 
 1. **On Android / cloud phone:** Open the [VDO.Ninja](https://vdo.ninja/) app → select **SCREEN** → enable **Capture System Audio** (Android 10+) and set your stream quality/FPS (e.g., `720p 60fps`). Copy the Stream ID (e.g., `rfplay99`) or full viewer URL.
-2. **In `index.html`:** Enter the Stream ID (or full `https://vdo.ninja/...` URL) once and choose a preset (`Low Latency 5 Mbps, H.264` or `Balanced 2.5 Mbps`). It is persisted server-side in `settings.json` (git-ignored) so it survives Cloudflare Quick Tunnel URL changes.
-3. **Click `Fullscreen Theater`:** Enters fullscreen landscape with Screen Wake Lock and keeps the iframe `pointer-events: none` so gamepad polling stays locked at 60Hz (heavy controller visualizer DOM updates are paused). Use the collapsible floating HUD pill to tap **Tap Video / Suara** (temporarily unlocks video interaction to unmute audio), **Kunci Fokus**, **Reset**, **Salin** (in Mouse Mode), or **Keluar** (stops the stream immediately to save data).
+2. **In `index.html`:** Switch video source to **VDO.Ninja (Opsional)**, enter the Stream ID (or full `https://vdo.ninja/...` URL) once, and choose a preset (`Low Latency 5 Mbps, H.264` or `Balanced 2.5 Mbps`). It is persisted server-side in `settings.json` (git-ignored).
+3. **Click `Fullscreen Theater`:** Enters fullscreen landscape with Screen Wake Lock and keeps the iframe `pointer-events: none` so gamepad polling stays locked at 60Hz. Use **Tap Video / Suara** ↔ **Kunci Fokus** in the floating HUD pill to unmute audio if needed.
 
 ## Key Features (v5 / Daemon v7)
 
@@ -146,6 +159,7 @@ adb shell am start-foreground-service -n com.gpbridge.cursor/.CursorService
 - `GET /profiles?token=<PIN>` — list valid profiles under `profiles/`
 - `POST /switch-profile?token=<PIN>` — body `{"profile": "<name>"}` to live-switch profile
 - `POST /settings/stream?token=<PIN>` — body `{"stream_id": "..."}` to persist VDO.Ninja Stream ID or `https://vdo.ninja/...` URL in `settings.json`
+- `WS /video?token=<PIN>&max_size=1280&fps=60&bitrate=4000000` — on-demand binary H.264 Annex-B stream (`0x01` keyframe w/ SPS+PPS, `0x00` delta)
 
 ## WebSocket Protocol (`/ws?token=<PIN>`)
 
