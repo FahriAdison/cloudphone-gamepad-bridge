@@ -310,6 +310,7 @@ class DaemonManager:
         self.serial = serial
         self.mapping = mapping
         self.profile_name = profile_name
+        self.target_size: tuple[int, int] | None = None
         self.scale_x = scale_x
         self.scale_y = scale_y
         self.res_w, self.res_h = mapping.get("resolution", [1280, 720])
@@ -359,7 +360,11 @@ class DaemonManager:
         self.mouse_close_pid: int | None = None
         self.on_mode_change: Callable[[str], None] | None = None
         self.on_daemon_status: Callable[[bool], None] | None = None
+        self.on_profile_change: Callable[[str], None] | None = None
+        self.on_mouse_pos: Callable[[int, int, int, int], None] | None = None
         self._last_daemon_ok: bool | None = None
+        self._last_pos_sent: tuple[int, int] | None = None
+        self._last_pos_emit = 0.0
 
         # Stick state
         self.lx = 0.0
@@ -413,6 +418,59 @@ class DaemonManager:
         self._last_daemon_ok = ok
         if self.on_daemon_status is not None:
             self.on_daemon_status(ok)
+
+    def _mouse_base_coords(self) -> tuple[int, int]:
+        bx = round(self.mx / self.scale_x) if self.scale_x > 0 else round(self.mx)
+        by = round(self.my / self.scale_y) if self.scale_y > 0 else round(self.my)
+        return int(bx), int(by)
+
+    def _emit_mouse_pos(self, force: bool = False) -> None:
+        if self.on_mouse_pos is None:
+            return
+        sx, sy = int(round(self.mx)), int(round(self.my))
+        now = time.monotonic()
+        if not force:
+            if (sx, sy) == self._last_pos_sent:
+                return
+            if now - self._last_pos_emit < 0.08:
+                return
+        self._last_pos_sent = (sx, sy)
+        self._last_pos_emit = now
+        bx, by = self._mouse_base_coords()
+        self.on_mouse_pos(sx, sy, bx, by)
+
+    async def apply_profile(
+        self,
+        profile_name: str,
+        mapping: dict,
+        scale_x: float,
+        scale_y: float,
+    ) -> None:
+        await self.reset_all()
+        self.profile_name = profile_name
+        self.mapping = mapping
+        self.scale_x = scale_x
+        self.scale_y = scale_y
+        self.res_w, self.res_h = mapping.get("resolution", [1280, 720])
+        self.cam_cfg = mapping.get("camera") or default_camera_cfg(float(self.res_w), float(self.res_h))
+        self.hold_cfg = mapping.get("hold_drag", {"button": 2, "radius": 220.0, "threshold": 0.25})
+        self.btn_map = {int(k): v for k, v in mapping.get("buttons", {}).items()}
+        combo_cfg = mapping.get("combos", {})
+        self.mod_btn = int(combo_cfg.get("modifier_button", 6))
+        self.mod_threshold = float(combo_cfg.get("modifier_threshold", 0.35))
+        self.combo_taps = {int(k): v for k, v in combo_cfg.get("taps", {}).items()}
+        self.combo_macros = {int(k): v for k, v in combo_cfg.get("macros", {}).items()}
+        self.hold_btn = int(self.hold_cfg.get("button", 2))
+        self.hold_radius = float(self.hold_cfg.get("radius", 220.0))
+        self.hold_threshold = float(self.hold_cfg.get("threshold", 0.25))
+        self.cam_x = float(self.cam_cfg["anchor_x"])
+        self.cam_y = float(self.cam_cfg["anchor_y"])
+        self.mx = clamp(self.mx, 0.0, float(self.res_w))
+        self.my = clamp(self.my, 0.0, float(self.res_h))
+        self._last_pos_sent = None
+        log(f"PROFILE switched -> {profile_name} ({len(self.btn_map)} tombol)")
+        if self.on_profile_change is not None:
+            self.on_profile_change(profile_name)
 
     def _schedule_save_settings(self) -> None:
         if self._save_task is not None and not self._save_task.done():
@@ -551,10 +609,13 @@ class DaemonManager:
             self.my = clamp(self.my, 0.0, float(self.res_h))
             await self.send_line(f"{ZERO_AXES_CMD}TR\nMH {self.mx:.1f} {self.my:.1f}\n")
             log(f"MODE -> MOUSE ({self.mx:.0f},{self.my:.0f})")
+            self._notify_mode()
+            self._emit_mouse_pos(force=True)
         else:
+            self._last_pos_sent = None
             await self.send_line(f"{ZERO_AXES_CMD}TR\nMOFF\n")
             log("MODE -> GAME [cursor hidden]")
-        self._notify_mode()
+            self._notify_mode()
 
     async def _tick_loop(self) -> None:
         anchor_x = float(self.cam_cfg["anchor_x"])
@@ -591,6 +652,7 @@ class DaemonManager:
                         if self.mouse_left_pid is not None:
                             cmd += f"TM {self.mouse_left_pid} {nx:.1f} {ny:.1f}\n"
                         await self.send_line(cmd)
+                        self._emit_mouse_pos()
                 await asyncio.sleep(interval)
                 continue
 
@@ -632,6 +694,12 @@ class DaemonManager:
                 continue
 
             # 2) Camera drag (pointerId = 0) with non-linear curve & split X/Y sensitivity
+            anchor_x = float(self.cam_cfg["anchor_x"])
+            anchor_y = float(self.cam_cfg["anchor_y"])
+            min_x = float(self.cam_cfg["min_x"])
+            max_x = float(self.cam_cfg["max_x"])
+            min_y = float(self.cam_cfg["min_y"])
+            max_y = float(self.cam_cfg["max_y"])
             rx = self.rx
             ry = self.ry
             if rx == 0.0 and ry == 0.0:
@@ -992,9 +1060,79 @@ async def handle_healthz(request: web.Request) -> web.Response:
     })
 
 
-async def handle_ws(request: web.Request) -> web.StreamResponse:
+def is_authorized(request: web.Request) -> bool:
     provided = request.query.get("token", "")
-    if not provided or not hmac.compare_digest(provided, TOKEN):
+    return bool(provided) and hmac.compare_digest(provided, TOKEN)
+
+
+def list_profiles_metadata(active_name: str) -> list[dict]:
+    items = []
+    for name in list_available_profiles():
+        path = PROFILES_DIR / name / "mapping.json"
+        game = name
+        genre = ""
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                game = str(meta.get("game") or name)
+                genre = str(meta.get("genre") or "")
+        except Exception:
+            continue
+        items.append({
+            "name": name,
+            "game": game,
+            "genre": genre,
+            "active": name == active_name,
+        })
+    return items
+
+
+async def handle_profiles(request: web.Request) -> web.Response:
+    if not is_authorized(request):
+        return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+    state: BridgeState = request.app["state"]
+    return web.json_response({
+        "ok": True,
+        "active": state.daemon.profile_name,
+        "profiles": list_profiles_metadata(state.daemon.profile_name),
+    }, headers={"Cache-Control": "no-store"})
+
+
+async def handle_switch_profile(request: web.Request) -> web.Response:
+    if not is_authorized(request):
+        return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "Body JSON tidak valid"}, status=400)
+    target = body.get("profile", "") if isinstance(body, dict) else ""
+    if not isinstance(target, str) or not target.strip():
+        return web.json_response({"ok": False, "error": "Field 'profile' wajib diisi"}, status=400)
+
+    try:
+        prof_name, _, raw_mapping = load_mapping_raw(profile=target.strip(), mapping_override="")
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+    except FileNotFoundError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=404)
+
+    state: BridgeState = request.app["state"]
+    try:
+        scaled, sx, sy = scale_mapping(raw_mapping, state.daemon.target_size)
+    except ValueError as exc:
+        return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    await state.daemon.apply_profile(prof_name, scaled, sx, sy)
+    return web.json_response({
+        "ok": True,
+        "profile": prof_name,
+        "game": scaled.get("game", prof_name),
+        "resolution": scaled.get("resolution", [1280, 720]),
+    }, headers={"Cache-Control": "no-store"})
+
+
+async def handle_ws(request: web.Request) -> web.StreamResponse:
+    if not is_authorized(request):
         log(f"WebSocket ditolak (token invalid) dari {request.remote}")
         return web.Response(status=403, text="Forbidden: token salah atau tidak ada")
 
@@ -1015,10 +1153,21 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
         if state.active_ws is ws and not ws.closed:
             asyncio.create_task(_safe_ws_send(ws, "DAEMON ok" if ok else "DAEMON dead"))
 
+    def send_profile(prof_name: str) -> None:
+        if state.active_ws is ws and not ws.closed:
+            asyncio.create_task(_safe_ws_send(ws, f"PROFILE {prof_name}"))
+
+    def send_mouse_pos(sx: int, sy: int, bx: int, by: int) -> None:
+        if state.active_ws is ws and not ws.closed:
+            asyncio.create_task(_safe_ws_send(ws, f"POS {sx} {sy} {bx} {by}"))
+
     state.daemon.on_mode_change = send_mode
     state.daemon.on_daemon_status = send_daemon
+    state.daemon.on_profile_change = send_profile
+    state.daemon.on_mouse_pos = send_mouse_pos
     await _safe_ws_send(ws, "MODE mouse" if state.daemon.mouse_mode else "MODE game")
     await _safe_ws_send(ws, "DAEMON ok" if state.daemon.alive else "DAEMON dead")
+    await _safe_ws_send(ws, f"PROFILE {state.daemon.profile_name}")
     log(f"WebSocket terhubung dari {request.remote}")
 
     try:
@@ -1034,6 +1183,8 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
             state.active_ws = None
             state.daemon.on_mode_change = None
             state.daemon.on_daemon_status = None
+            state.daemon.on_profile_change = None
+            state.daemon.on_mouse_pos = None
             await state.daemon.reset_all()
             log("WebSocket terputus -> L-stick=0 & semua sentuhan dilepas (TR)")
     return ws
@@ -1068,6 +1219,7 @@ def main() -> int:
         scale_y=sy,
         settings=settings,
     )
+    daemon.target_size = target_size
     state = BridgeState(daemon)
 
     app = web.Application()
@@ -1075,6 +1227,8 @@ def main() -> int:
     app.router.add_get("/", handle_index)
     app.router.add_get("/mapping.json", handle_mapping)
     app.router.add_get("/healthz", handle_healthz)
+    app.router.add_get("/profiles", handle_profiles)
+    app.router.add_post("/switch-profile", handle_switch_profile)
     app.router.add_get("/ws", handle_ws)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)

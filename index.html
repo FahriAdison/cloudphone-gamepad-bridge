@@ -89,19 +89,43 @@
     .mouse-banner {
       display: none;
       align-items: center;
-      justify-content: center;
-      gap: 6px;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
       padding: 8px 10px;
       border-radius: 10px;
       font-weight: 800;
       font-size: 13px;
-      letter-spacing: .3px;
+      letter-spacing: .2px;
       color: #1f1300;
       background: linear-gradient(90deg, #fbbf24, #f59e0b);
       border: 1px solid #fde68a;
       box-shadow: 0 0 14px rgba(245,158,11,.35);
     }
     .mouse-banner.show { display: flex; }
+    .copy-pos-btn {
+      background: #1f1300;
+      color: #fde68a;
+      border: 1px solid rgba(31,19,0,.4);
+      border-radius: 8px;
+      padding: 6px 10px;
+      min-height: 36px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .profile-select {
+      flex: 1;
+      background: #0d121c;
+      color: var(--text);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 6px 8px;
+      min-height: 38px;
+      font-size: 12px;
+      font-weight: 600;
+    }
     body.mouse-active .card { border-color: rgba(245,158,11,.45); }
     .dot {
       width: 8px;
@@ -325,7 +349,10 @@
 </head>
 <body>
   <div class="wrap">
-    <div id="mouseBanner" class="mouse-banner">MOUSE MODE (L2+R3 keluar)</div>
+    <div id="mouseBanner" class="mouse-banner">
+      <span>MOUSE MODE (L2+R3 keluar)</span>
+      <button id="btnCopyPos" class="copy-pos-btn" type="button">Salin [640, 360]</button>
+    </div>
 
     <div class="card">
       <div class="row">
@@ -385,9 +412,15 @@
       </div>
     </div>
 
-    <details class="card tuning">
-      <summary>Pengaturan &amp; Sensitivitas</summary>
+    <details id="tuningDrawer" class="card tuning">
+      <summary>Pengaturan, Profil &amp; Sensitivitas</summary>
       <div class="drawer-body">
+        <div class="slider-row" style="margin-bottom:8px">
+          <span class="mono" style="width:110px">Profil Game</span>
+          <select id="profileSelect" class="profile-select" aria-label="Pilih Profil Game">
+            <option value="">Memuat profil...</option>
+          </select>
+        </div>
         <div class="slider-row">
           <span class="mono" style="width:110px">Deadzone</span>
           <input id="dzSlider" type="range" min="0" max="0.30" step="0.01" value="0.10" aria-label="Deadzone" />
@@ -459,6 +492,9 @@
       };
 
       const mouseBanner = document.getElementById("mouseBanner");
+      const btnCopyPos = document.getElementById("btnCopyPos");
+      const tuningDrawer = document.getElementById("tuningDrawer");
+      const profileSelect = document.getElementById("profileSelect");
       const daemonBadge = document.getElementById("daemonBadge");
       const modBadge = document.getElementById("modBadge");
       const profileBadge = document.getElementById("profileBadge");
@@ -505,8 +541,102 @@
       let modButton = 6;
       let modThreshold = 0.35;
       let isMouseMode = false;
+      let lastBasePos = [640, 360];
+      let copyTimer = null;
       let btnEls = {};
       const prevButtons = {};
+
+      function updatePosButton(bx, by) {
+        lastBasePos = [bx, by];
+        if (!copyTimer) {
+          btnCopyPos.textContent = `Salin [${bx}, ${by}]`;
+        }
+      }
+
+      btnCopyPos.addEventListener("click", () => {
+        const text = `[${lastBasePos[0]}, ${lastBasePos[1]}]`;
+        const showDone = () => {
+          btnCopyPos.textContent = `Tersalin ${text}`;
+          if (copyTimer) clearTimeout(copyTimer);
+          copyTimer = setTimeout(() => {
+            copyTimer = null;
+            btnCopyPos.textContent = `Salin [${lastBasePos[0]}, ${lastBasePos[1]}]`;
+          }, 1200);
+        };
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+          navigator.clipboard.writeText(text).then(showDone).catch(() => {});
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand("copy"); showDone(); } catch {}
+          document.body.removeChild(ta);
+        }
+      });
+
+      function fetchMapping() {
+        return fetch("/mapping.json", { cache: "no-store" })
+          .then((r) => r.ok ? r.json() : null)
+          .then((m) => {
+            if (!m) return;
+            const profLabel = m.game || m.profile || "";
+            if (profLabel) {
+              profileBadge.textContent = profLabel;
+              profileBadge.style.display = "inline-block";
+            }
+            if (m.profile && profileSelect.value !== m.profile) {
+              profileSelect.value = m.profile;
+            }
+            buildButtonsFromMapping(m);
+            if (m.settings) {
+              applySettingsUI(m.settings);
+              saveLocalSettings();
+            }
+          })
+          .catch(() => {});
+      }
+
+      function fetchProfiles() {
+        if (!token) return;
+        fetch(`/profiles?token=${encodeURIComponent(token)}`, { cache: "no-store" })
+          .then((r) => r.ok ? r.json() : null)
+          .then((data) => {
+            if (!data || !Array.isArray(data.profiles)) return;
+            profileSelect.textContent = "";
+            for (const p of data.profiles) {
+              const opt = document.createElement("option");
+              opt.value = p.name;
+              opt.textContent = p.genre ? `${p.game} (${p.genre})` : p.game;
+              if (p.name === data.active) opt.selected = true;
+              profileSelect.appendChild(opt);
+            }
+          })
+          .catch(() => {});
+      }
+
+      profileSelect.addEventListener("change", () => {
+        const chosen = profileSelect.value;
+        if (!chosen || !token) return;
+        fetch(`/switch-profile?token=${encodeURIComponent(token)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ profile: chosen }),
+        })
+          .then((r) => r.ok ? r.json() : null)
+          .then((res) => {
+            if (res && res.ok) {
+              fetchMapping();
+            }
+          })
+          .catch(() => {});
+      });
+
+      tuningDrawer.addEventListener("toggle", () => {
+        if (tuningDrawer.open) fetchProfiles();
+      });
 
       function compactLabel(label) {
         return String(label || "").split("/")[0].trim().slice(0, 10);
@@ -812,6 +942,7 @@
         ws.onopen = () => {
           setWsStatus("ok", "WS: Terhubung");
           lastAxesKey = "";
+          fetchProfiles();
         };
         ws.onmessage = (ev) => {
           const msg = String(ev.data || "").trim();
@@ -823,6 +954,21 @@
             daemonBadge.style.display = "none";
           } else if (msg === "DAEMON dead") {
             daemonBadge.style.display = "inline-block";
+          } else if (msg.startsWith("PROFILE ")) {
+            const name = msg.slice(8).trim();
+            if (name) {
+              fetchMapping();
+              fetchProfiles();
+            }
+          } else if (msg.startsWith("POS ")) {
+            const parts = msg.split(/\s+/);
+            if (parts.length === 5) {
+              const bx = parseInt(parts[3], 10);
+              const by = parseInt(parts[4], 10);
+              if (Number.isFinite(bx) && Number.isFinite(by)) {
+                updatePosButton(bx, by);
+              }
+            }
           }
         };
         ws.onclose = (ev) => {
@@ -985,22 +1131,8 @@
         requestAnimationFrame(tick);
       }
 
-      fetch("/mapping.json", { cache: "no-store" })
-        .then((r) => r.ok ? r.json() : null)
-        .then((m) => {
-          if (!m) return;
-          const profLabel = m.game || m.profile || "";
-          if (profLabel) {
-            profileBadge.textContent = profLabel;
-            profileBadge.style.display = "inline-block";
-          }
-          buildButtonsFromMapping(m);
-          if (m.settings) {
-            applySettingsUI(m.settings);
-            saveLocalSettings();
-          }
-        })
-        .catch(() => {});
+      fetchMapping();
+      fetchProfiles();
 
       updateFocusUi(document.hasFocus());
       connectWs();

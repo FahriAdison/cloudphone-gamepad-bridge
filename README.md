@@ -56,6 +56,11 @@ If an invalid profile name is supplied, `start.sh` / `server.py` exits with a cl
   - Left or Right Stick moves the cursor at 60Hz within `0..res_w × 0..res_h`.
   - `A` clicks / holds / drags via touchscreen events at the cursor position; `B` taps the Close/`X` button (`START` coordinate in the active profile).
   - `server.py` best-effort auto-starts `com.gpbridge.cursor/.CursorService` on startup (non-fatal if the APK is not installed).
+- **Quick Coordinate Capture (Mouse Mode)**:
+  - While in Mouse Mode, the server streams throttled `POS <screen_x> <screen_y> <base_x> <base_y>` coordinates to the browser banner.
+  - Tap **`Salin [x, y]`** to copy the baseline-normalized `[base_x, base_y]` coordinates directly to your clipboard when authoring new `profiles/<game>/mapping.json` files.
+- **Live Profile Switcher**:
+  - Switch between installed game profiles directly from the **Pengaturan, Profil & Sensitivitas** drawer in `index.html` (or via `GET /profiles?token=<PIN>` and `POST /switch-profile?token=<PIN>`) without restarting `start.sh` or changing the Cloudflare URL.
 - **Console Camera Response Curve + Split X/Y Sensitivity**:
   - Non-linear formula: `copysign(abs(v) ** cam_curve, v)` (default `cam_curve = 1.6`).
   - Separate defaults: `cam_sens_x = 22.0`, `cam_sens_y = 13.0` (~60% vertical stability), `mouse_speed = 14.0`.
@@ -126,6 +131,13 @@ adb shell am start-foreground-service -n com.gpbridge.cursor/.CursorService
 | `GP_DEVICE_ID` | auto-detect (`fallback=3`) | Override Android `InputDevice` ID |
 | `GP_DEBUG` | `1` | Set `0` to silence button/touch debug logs |
 
+### HTTP Endpoints
+- `GET /` — mobile controller UI (`index.html`)
+- `GET /healthz` — runtime status (no device serial exposed)
+- `GET /mapping.json` — active scaled profile + persisted `settings`
+- `GET /profiles?token=<PIN>` — list valid profiles under `profiles/`
+- `POST /switch-profile?token=<PIN>` — body `{"profile": "<name>"}` to live-switch profile
+
 ## WebSocket Protocol (`/ws?token=<PIN>`)
 
 - Client → Server:
@@ -138,5 +150,8 @@ adb shell am start-foreground-service -n com.gpbridge.cursor/.CursorService
   - `R` — reset sticks and release all active touch pointers
 - Server → Client:
   - `MODE mouse` / `MODE game` — active input mode indicator
+  - `DAEMON ok` / `DAEMON dead` — Android `GamepadDaemon` health status
+  - `PROFILE <name>` — active profile changed
+  - `POS <screen_x> <screen_y> <base_x> <base_y>` — live Mouse Mode cursor position (throttled)
 - Daemon Commands (`stdin`): `A`, `K`, `TD`, `TM`, `TU`, `TR`, `MH <x> <y>`, `MOFF`, `R`, `Q`
 - Cursor Overlay UDP (`127.0.0.1:18766`): `M <x> <y>` (show/move arrow), `H` (hide arrow)
