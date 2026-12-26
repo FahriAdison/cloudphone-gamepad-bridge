@@ -35,7 +35,7 @@
       display: flex;
       flex-direction: column;
       gap: 7px;
-      padding: 8px;
+      padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
       max-width: 720px;
       margin: 0 auto;
     }
@@ -64,14 +64,27 @@
       border: 1px solid var(--line);
     }
     .badge {
-      font-size: 10px;
+      font-size: 11px;
       font-weight: 700;
       color: #7dd3fc;
       background: rgba(56,189,248,.12);
       border: 1px solid rgba(56,189,248,.35);
       border-radius: 999px;
-      padding: 2px 7px;
-      letter-spacing: .3px;
+      padding: 2px 8px;
+      letter-spacing: .2px;
+    }
+    .badge.bad {
+      color: #fca5a5;
+      background: rgba(239,68,68,.16);
+      border-color: rgba(239,68,68,.45);
+    }
+    .badge.mod {
+      color: #ddd6fe;
+      background: rgba(167,139,250,.22);
+      border-color: rgba(167,139,250,.55);
+    }
+    body.l2-active #btnGrid .b.mod {
+      box-shadow: 0 0 10px rgba(167,139,250,.65);
     }
     .mouse-banner {
       display: none;
@@ -185,7 +198,10 @@
     .bar > i {
       display: block;
       height: 100%;
-      width: 0%;
+      width: 100%;
+      transform: scaleX(0);
+      transform-origin: left center;
+      will-change: transform;
       background: var(--accent);
     }
     .bar.mod > i { background: var(--mod); }
@@ -202,11 +218,11 @@
     }
     .b {
       text-align: center;
-      padding: 5px 2px;
+      padding: 6px 2px;
       border-radius: 7px;
       background: #0d121c;
       border: 1px solid var(--line);
-      font-size: 10px;
+      font-size: 11px;
       font-weight: 700;
       color: var(--muted);
       line-height: 1.25;
@@ -215,8 +231,8 @@
     .b span {
       display: block;
       font-weight: 400;
-      font-size: 9px;
-      opacity: .8;
+      font-size: 10px;
+      opacity: .85;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -255,12 +271,34 @@
       background: #1a2130;
       color: var(--text);
       border: 1px solid var(--line);
-      border-radius: 7px;
-      padding: 4px 10px;
+      border-radius: 9px;
+      padding: 8px 12px;
+      min-height: 40px;
+      min-width: 44px;
       font-size: 12px;
       font-weight: 600;
       cursor: pointer;
     }
+    details.tuning > summary {
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text);
+      padding: 6px 2px;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      min-height: 36px;
+    }
+    details.tuning > summary::-webkit-details-marker { display: none; }
+    details.tuning > summary::after {
+      content: "▾";
+      color: var(--muted);
+      font-size: 13px;
+    }
+    details.tuning[open] > summary::after { content: "▴"; }
+    details.tuning .drawer-body { margin-top: 6px; }
     .btn-sm.on {
       background: rgba(34,197,94,.18);
       border-color: var(--ok);
@@ -293,6 +331,8 @@
       <div class="row">
         <div class="row" style="gap:6px">
           <span class="pill"><span id="wsDot" class="dot"></span><span id="wsLabel">WS: Putus</span></span>
+          <span id="daemonBadge" class="badge bad" style="display:none">DAEMON: Putus</span>
+          <span id="modBadge" class="badge mod" style="display:none">L2 COMBO</span>
           <span class="badge">HYBRID v5</span>
           <span id="profileBadge" class="badge" style="color:#a7f3d0;background:rgba(34,197,94,.12);border-color:rgba(34,197,94,.35);display:none"></span>
         </div>
@@ -345,38 +385,41 @@
       </div>
     </div>
 
-    <div class="card">
-      <div class="slider-row">
-        <span class="mono" style="width:110px">Deadzone</span>
-        <input id="dzSlider" type="range" min="0" max="0.30" step="0.01" value="0.10" />
-        <span id="dzVal" class="mono" style="width:36px;text-align:right">0.10</span>
+    <details class="card tuning">
+      <summary>Pengaturan &amp; Sensitivitas</summary>
+      <div class="drawer-body">
+        <div class="slider-row">
+          <span class="mono" style="width:110px">Deadzone</span>
+          <input id="dzSlider" type="range" min="0" max="0.30" step="0.01" value="0.10" aria-label="Deadzone" />
+          <span id="dzVal" class="mono" style="width:36px;text-align:right">0.10</span>
+        </div>
+        <div class="slider-row">
+          <span class="mono" style="width:110px">Sens. Kam X</span>
+          <input id="camXSlider" type="range" min="4" max="50" step="1" value="22" aria-label="Sensitivitas Kamera X" />
+          <span id="camXVal" class="mono" style="width:36px;text-align:right">22</span>
+        </div>
+        <div class="slider-row">
+          <span class="mono" style="width:110px">Sens. Kam Y</span>
+          <input id="camYSlider" type="range" min="4" max="40" step="1" value="13" aria-label="Sensitivitas Kamera Y" />
+          <span id="camYVal" class="mono" style="width:36px;text-align:right">13</span>
+        </div>
+        <div class="slider-row">
+          <span class="mono" style="width:110px">Kurva</span>
+          <input id="curveSlider" type="range" min="1.0" max="2.5" step="0.05" value="1.60" aria-label="Kurva Kamera" />
+          <span id="curveVal" class="mono" style="width:36px;text-align:right">1.60</span>
+        </div>
+        <div class="slider-row">
+          <span class="mono" style="width:110px">Sens. Drag Mata</span>
+          <input id="eyeSlider" type="range" min="2" max="20" step="0.5" value="6.5" aria-label="Sensitivitas Hold Drag" />
+          <span id="eyeVal" class="mono" style="width:36px;text-align:right">6.5</span>
+        </div>
+        <div class="slider-row">
+          <span class="mono" style="width:110px">Kecepatan Kursor</span>
+          <input id="mouseSlider" type="range" min="4" max="36" step="1" value="14" aria-label="Kecepatan Kursor Mouse" />
+          <span id="mouseVal" class="mono" style="width:36px;text-align:right">14</span>
+        </div>
       </div>
-      <div class="slider-row">
-        <span class="mono" style="width:110px">Sens. Kam X</span>
-        <input id="camXSlider" type="range" min="4" max="50" step="1" value="22" />
-        <span id="camXVal" class="mono" style="width:36px;text-align:right">22</span>
-      </div>
-      <div class="slider-row">
-        <span class="mono" style="width:110px">Sens. Kam Y</span>
-        <input id="camYSlider" type="range" min="4" max="40" step="1" value="13" />
-        <span id="camYVal" class="mono" style="width:36px;text-align:right">13</span>
-      </div>
-      <div class="slider-row">
-        <span class="mono" style="width:110px">Kurva</span>
-        <input id="curveSlider" type="range" min="1.0" max="2.5" step="0.05" value="1.60" />
-        <span id="curveVal" class="mono" style="width:36px;text-align:right">1.60</span>
-      </div>
-      <div class="slider-row">
-        <span class="mono" style="width:110px">Sens. Drag Mata</span>
-        <input id="eyeSlider" type="range" min="2" max="20" step="0.5" value="6.5" />
-        <span id="eyeVal" class="mono" style="width:36px;text-align:right">6.5</span>
-      </div>
-      <div class="slider-row">
-        <span class="mono" style="width:110px">Kecepatan Kursor</span>
-        <input id="mouseSlider" type="range" min="4" max="36" step="1" value="14" />
-        <span id="mouseVal" class="mono" style="width:36px;text-align:right">14</span>
-      </div>
-    </div>
+    </details>
   </div>
 
   <script>
@@ -416,6 +459,8 @@
       };
 
       const mouseBanner = document.getElementById("mouseBanner");
+      const daemonBadge = document.getElementById("daemonBadge");
+      const modBadge = document.getElementById("modBadge");
       const profileBadge = document.getElementById("profileBadge");
       const btnGrid = document.getElementById("btnGrid");
       const comboHints = document.getElementById("comboHints");
@@ -452,6 +497,7 @@
       const elRx = document.getElementById("rx");
       const elRy = document.getElementById("ry");
       const elLt = document.getElementById("lt");
+      let elRt = document.getElementById("rt");
       const ltBar = document.getElementById("ltBar");
       const rtBar = document.getElementById("rtBar");
 
@@ -520,21 +566,50 @@
         }
         renderButtons(list);
 
-        if (btns["7"] && btns["7"].label) {
-          const curRt = rtBar.style.width ? (parseFloat(rtBar.style.width) / 100).toFixed(2) : "0.00";
-          r2Title.innerHTML = `R2 (${compactLabel(btns["7"].label)}): <span id="rt">${curRt}</span>`;
-        }
-        const hints = ["<b>L2+R3</b> Mouse"];
+        const rtCurText = elRt ? elRt.textContent : "0.00";
+        r2Title.textContent = "";
+        const r2Prefix = btns["7"] && btns["7"].label
+          ? `R2 (${compactLabel(btns["7"].label)}): `
+          : "R2: ";
+        r2Title.appendChild(document.createTextNode(r2Prefix));
+        const rtSpan = document.createElement("span");
+        rtSpan.id = "rt";
+        rtSpan.textContent = rtCurText;
+        r2Title.appendChild(rtSpan);
+        elRt = rtSpan;
+
+        comboHints.textContent = "";
+        const hintItems = [["L2+R3", "Mouse"]];
         const combos = mapping.combos || {};
         for (const group of [combos.macros || {}, combos.taps || {}]) {
           for (const cfg of Object.values(group)) {
             if (cfg && cfg.name && cfg.label) {
-              hints.push(`<b>${cfg.name}</b> ${compactLabel(cfg.label)}`);
+              hintItems.push([cfg.name, compactLabel(cfg.label)]);
             }
           }
         }
-        comboHints.innerHTML = hints.join(" &bull; ") +
-          "<br>Tahan <b>X</b> + <b>R-Stick</b> = Geser Mata halus (L-Stick tetap jalan!)";
+        hintItems.forEach(([key, desc], i) => {
+          if (i > 0) comboHints.appendChild(document.createTextNode(" • "));
+          const b = document.createElement("b");
+          b.textContent = key;
+          comboHints.appendChild(b);
+          comboHints.appendChild(document.createTextNode(` ${desc}`));
+        });
+        const holdBtn = mapping.hold_drag && mapping.hold_drag.button;
+        if (holdBtn !== undefined && btns[String(holdBtn)]) {
+          const hName = SHORT_NAME[btns[String(holdBtn)].name] || btns[String(holdBtn)].name || `B${holdBtn}`;
+          const hLabel = compactLabel(btns[String(holdBtn)].label || "Drag");
+          comboHints.appendChild(document.createElement("br"));
+          comboHints.appendChild(document.createTextNode("Tahan "));
+          const bKey = document.createElement("b");
+          bKey.textContent = hName;
+          comboHints.appendChild(bKey);
+          comboHints.appendChild(document.createTextNode(" + "));
+          const bStick = document.createElement("b");
+          bStick.textContent = "R-Stick";
+          comboHints.appendChild(bStick);
+          comboHints.appendChild(document.createTextNode(` = Geser ${hLabel}`));
+        }
       }
 
       renderButtons(FALLBACK_BUTTONS);
@@ -744,6 +819,10 @@
             setMouseModeUI(true);
           } else if (msg === "MODE game") {
             setMouseModeUI(false);
+          } else if (msg === "DAEMON ok") {
+            daemonBadge.style.display = "none";
+          } else if (msg === "DAEMON dead") {
+            daemonBadge.style.display = "inline-block";
           }
         };
         ws.onclose = (ev) => {
@@ -801,6 +880,16 @@
         }
       });
       window.addEventListener("pagehide", sendReset);
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) sendReset();
+      });
+
+      const lastUi = {
+        lx: "", ly: "", rx: "", ry: "", lt: "", rt: "",
+        kl: "", kr: "", bl: "", br: "", mod: false,
+      };
+      let lastAxesSendMs = 0;
+      const AXES_MIN_INTERVAL_MS = 16;
 
       function applyDz(v) {
         if (typeof v !== "number" || !Number.isFinite(v)) return 0;
@@ -836,22 +925,35 @@
           const lt = ltRaw < deadzone ? 0 : Math.min(1, ltRaw);
           const rt = rtRaw < deadzone ? 0 : Math.min(1, rtRaw);
 
-          knobL.style.transform = `translate(calc(-50% + ${(lx * 18).toFixed(1)}px), calc(-50% + ${(ly * 18).toFixed(1)}px))`;
-          knobR.style.transform = `translate(calc(-50% + ${(rx * 18).toFixed(1)}px), calc(-50% + ${(ry * 18).toFixed(1)}px))`;
-          elLx.textContent = lx.toFixed(2);
-          elLy.textContent = ly.toFixed(2);
-          elRx.textContent = rx.toFixed(2);
-          elRy.textContent = ry.toFixed(2);
-          elLt.textContent = lt.toFixed(2);
-          const rtEl = document.getElementById("rt");
-          if (rtEl) rtEl.textContent = rt.toFixed(2);
-          ltBar.style.width = `${(lt * 100).toFixed(0)}%`;
-          rtBar.style.width = `${(rt * 100).toFixed(0)}%`;
+          const lxStr = lx.toFixed(2);
+          const lyStr = ly.toFixed(2);
+          const rxStr = rx.toFixed(2);
+          const ryStr = ry.toFixed(2);
+          const ltStr = lt.toFixed(2);
+          const rtStr = rt.toFixed(2);
+          const klStr = `translate(calc(-50% + ${(lx * 18).toFixed(1)}px), calc(-50% + ${(ly * 18).toFixed(1)}px))`;
+          const krStr = `translate(calc(-50% + ${(rx * 18).toFixed(1)}px), calc(-50% + ${(ry * 18).toFixed(1)}px))`;
+          const blStr = `scaleX(${lt.toFixed(3)})`;
+          const brStr = `scaleX(${rt.toFixed(3)})`;
+
+          if (klStr !== lastUi.kl) { lastUi.kl = klStr; knobL.style.transform = klStr; }
+          if (krStr !== lastUi.kr) { lastUi.kr = krStr; knobR.style.transform = krStr; }
+          if (lxStr !== lastUi.lx) { lastUi.lx = lxStr; elLx.textContent = lxStr; }
+          if (lyStr !== lastUi.ly) { lastUi.ly = lyStr; elLy.textContent = lyStr; }
+          if (rxStr !== lastUi.rx) { lastUi.rx = rxStr; elRx.textContent = rxStr; }
+          if (ryStr !== lastUi.ry) { lastUi.ry = ryStr; elRy.textContent = ryStr; }
+          if (ltStr !== lastUi.lt) { lastUi.lt = ltStr; elLt.textContent = ltStr; }
+          if (rtStr !== lastUi.rt && elRt) { lastUi.rt = rtStr; elRt.textContent = rtStr; }
+          if (blStr !== lastUi.bl) { lastUi.bl = blStr; ltBar.style.transform = blStr; }
+          if (brStr !== lastUi.br) { lastUi.br = brStr; rtBar.style.transform = brStr; }
 
           const out = [];
+          const nowMs = performance.now();
           const axesLine = `A ${lx.toFixed(3)} ${ly.toFixed(3)} ${rx.toFixed(3)} ${ry.toFixed(3)} ${lt.toFixed(3)} ${rt.toFixed(3)} 0 0`;
-          if (axesLine !== lastAxesKey) {
+          const isZeroAxes = lx === 0 && ly === 0 && rx === 0 && ry === 0 && lt === 0 && rt === 0;
+          if (axesLine !== lastAxesKey && (isZeroAxes || nowMs - lastAxesSendMs >= AXES_MIN_INTERVAL_MS)) {
             lastAxesKey = axesLine;
+            lastAxesSendMs = nowMs;
             out.push(axesLine);
           }
 
@@ -868,6 +970,12 @@
                 playHaptic(gp, idx);
               }
             }
+          }
+          const modNow = prevButtons[modButton] === 1;
+          if (modNow !== lastUi.mod) {
+            lastUi.mod = modNow;
+            modBadge.style.display = modNow ? "inline-block" : "none";
+            document.body.classList.toggle("l2-active", modNow);
           }
 
           if (out.length > 0) {

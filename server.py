@@ -24,6 +24,7 @@ INDEX_HTML = BASE_DIR / "index.html"
 SETTINGS_FILE = BASE_DIR / "settings.json"
 DEFAULT_PROFILE = "silver-palace"
 
+APP_VERSION = "hybrid-v5"
 PIN_ALPHABET = string.ascii_uppercase + string.digits
 HOST = os.environ.get("GP_HOST", "127.0.0.1")
 PORT = int(os.environ.get("GP_PORT", "8765"))
@@ -38,12 +39,25 @@ CAM_POINTER_ID = 0
 TICK_HZ = 60.0
 BUTTON_POINTER_POOL = tuple(range(1, 10))  # pointerId 1..9
 SETTINGS_DEBOUNCE_S = 0.35
+WS_HEARTBEAT_S = 8.0
 MOUSE_TOGGLE_BTN = 11  # R3 (paired with L2 modifier)
 
 DEFAULT_CAM_SENS_X = 22.0
 DEFAULT_CAM_SENS_Y = 13.0
 DEFAULT_CAM_CURVE = 1.6
 DEFAULT_MOUSE_SPEED = 14.0
+
+# Single source of truth for persisted tuning settings:
+# key -> (ws_op, lo, hi, decimals, default)
+SETTINGS_SPEC: dict[str, tuple[str, float, float, int, float]] = {
+    "deadzone": ("D", 0.0, 0.30, 2, 0.10),
+    "cam_sens_x": ("SX", 2.0, 60.0, 1, DEFAULT_CAM_SENS_X),
+    "cam_sens_y": ("SY", 2.0, 60.0, 1, DEFAULT_CAM_SENS_Y),
+    "cam_curve": ("SC", 1.0, 2.5, 2, DEFAULT_CAM_CURVE),
+    "eye_drag_sensitivity": ("E", 1.0, 25.0, 1, 6.5),
+    "mouse_speed": ("MS", 2.0, 40.0, 1, DEFAULT_MOUSE_SPEED),
+}
+WS_SETTING_OPS: dict[str, str] = {spec[0]: key for key, spec in SETTINGS_SPEC.items()}
 
 KEYCODE_TO_BTN = {
     96: 0, 97: 1, 99: 2, 100: 3,
@@ -119,34 +133,33 @@ def load_mapping_raw(
     return prof_name, path, data
 
 
-def load_settings(mapping: dict) -> dict:
-    defaults = {
-        "deadzone": 0.10,
-        "cam_sens_x": DEFAULT_CAM_SENS_X,
-        "cam_sens_y": DEFAULT_CAM_SENS_Y,
-        "cam_curve": DEFAULT_CAM_CURVE,
-        "eye_drag_sensitivity": float(mapping.get("hold_drag", {}).get("default_sensitivity", 6.5)),
-        "mouse_speed": DEFAULT_MOUSE_SPEED,
+def default_camera_cfg(width: float, height: float) -> dict:
+    return {
+        "anchor_x": round(width * 0.66, 1),
+        "anchor_y": round(height * 0.31, 1),
+        "min_x": round(width * 0.44, 1),
+        "max_x": round(width * 0.83, 1),
+        "min_y": round(height * 0.14, 1),
+        "max_y": round(height * 0.46, 1),
     }
+
+
+def load_settings(mapping: dict) -> dict:
+    defaults = {key: spec[4] for key, spec in SETTINGS_SPEC.items()}
+    hold_def = mapping.get("hold_drag", {}).get("default_sensitivity")
+    if isinstance(hold_def, (int, float)):
+        _, lo, hi, decimals, _ = SETTINGS_SPEC["eye_drag_sensitivity"]
+        defaults["eye_drag_sensitivity"] = round(clamp(float(hold_def), lo, hi), decimals)
     if not SETTINGS_FILE.is_file():
         return defaults
     try:
         data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            if "deadzone" in data:
-                defaults["deadzone"] = round(clamp(float(data["deadzone"]), 0.0, 0.30), 2)
-            if "cam_sens_x" in data:
-                defaults["cam_sens_x"] = round(clamp(float(data["cam_sens_x"]), 2.0, 60.0), 1)
-            elif "cam_sensitivity" in data:
-                defaults["cam_sens_x"] = round(clamp(float(data["cam_sensitivity"]), 2.0, 60.0), 1)
-            if "cam_sens_y" in data:
-                defaults["cam_sens_y"] = round(clamp(float(data["cam_sens_y"]), 2.0, 60.0), 1)
-            if "cam_curve" in data:
-                defaults["cam_curve"] = round(clamp(float(data["cam_curve"]), 1.0, 2.5), 2)
-            if "eye_drag_sensitivity" in data:
-                defaults["eye_drag_sensitivity"] = round(clamp(float(data["eye_drag_sensitivity"]), 1.0, 25.0), 1)
-            if "mouse_speed" in data:
-                defaults["mouse_speed"] = round(clamp(float(data["mouse_speed"]), 2.0, 40.0), 1)
+            for key, (_, lo, hi, decimals, _) in SETTINGS_SPEC.items():
+                if key in data:
+                    defaults[key] = round(clamp(float(data[key]), lo, hi), decimals)
+                elif key == "cam_sens_x" and "cam_sensitivity" in data:
+                    defaults[key] = round(clamp(float(data["cam_sensitivity"]), lo, hi), decimals)
     except Exception as exc:
         log(f"WARN: gagal baca settings.json ({exc}), pakai default")
     return defaults
@@ -181,7 +194,19 @@ def detect_landscape_size(serial: str) -> tuple[int, int] | None:
 def scale_mapping(mapping: dict, target_size: tuple[int, int] | None) -> tuple[dict, float, float]:
     scaled = copy.deepcopy(mapping)
     base_res = scaled.get("resolution", [1280, 720])
+    if not isinstance(base_res, (list, tuple)) or len(base_res) != 2:
+        raise ValueError(f"Format resolution tidak valid: {base_res!r}")
     base_w, base_h = float(base_res[0]), float(base_res[1])
+    if not (math.isfinite(base_w) and math.isfinite(base_h) and base_w > 0 and base_h > 0):
+        raise ValueError(f"Nilai resolution harus positif: {base_res!r}")
+
+    if not isinstance(scaled.get("camera"), dict):
+        scaled["camera"] = default_camera_cfg(base_w, base_h)
+    else:
+        cam_def = default_camera_cfg(base_w, base_h)
+        for k, v in cam_def.items():
+            scaled["camera"].setdefault(k, v)
+
     if target_size is None:
         return scaled, 1.0, 1.0
 
@@ -287,8 +312,8 @@ class DaemonManager:
         self.profile_name = profile_name
         self.scale_x = scale_x
         self.scale_y = scale_y
-        self.cam_cfg = mapping["camera"]
         self.res_w, self.res_h = mapping.get("resolution", [1280, 720])
+        self.cam_cfg = mapping.get("camera") or default_camera_cfg(float(self.res_w), float(self.res_h))
         self.hold_cfg = mapping.get("hold_drag", {"button": 2, "radius": 220.0, "threshold": 0.25})
         self.btn_map: dict[int, dict] = {
             int(k): v for k, v in mapping.get("buttons", {}).items()
@@ -333,6 +358,8 @@ class DaemonManager:
         self.mouse_left_pid: int | None = None
         self.mouse_close_pid: int | None = None
         self.on_mode_change: Callable[[str], None] | None = None
+        self.on_daemon_status: Callable[[bool], None] | None = None
+        self._last_daemon_ok: bool | None = None
 
         # Stick state
         self.lx = 0.0
@@ -380,6 +407,13 @@ class DaemonManager:
         if self.on_mode_change is not None:
             self.on_mode_change("mouse" if self.mouse_mode else "game")
 
+    def _notify_daemon(self, ok: bool) -> None:
+        if self._last_daemon_ok == ok:
+            return
+        self._last_daemon_ok = ok
+        if self.on_daemon_status is not None:
+            self.on_daemon_status(ok)
+
     def _schedule_save_settings(self) -> None:
         if self._save_task is not None and not self._save_task.done():
             self._save_task.cancel()
@@ -393,10 +427,13 @@ class DaemonManager:
             raise
 
     def write_settings_now(self) -> None:
-        payload = json.dumps(self.current_settings(), indent=2) + "\n"
-        tmp = SETTINGS_FILE.with_suffix(".json.tmp")
-        tmp.write_text(payload, encoding="utf-8")
-        tmp.replace(SETTINGS_FILE)
+        try:
+            payload = json.dumps(self.current_settings(), indent=2) + "\n"
+            tmp = SETTINGS_FILE.with_suffix(".json.tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            tmp.replace(SETTINGS_FILE)
+        except OSError as exc:
+            log(f"WARN: gagal simpan settings.json ({exc})")
 
     async def start(self) -> None:
         async with self.lock:
@@ -407,6 +444,9 @@ class DaemonManager:
     async def _start_locked(self) -> None:
         if self.alive:
             return
+        for task in self.reader_tasks:
+            task.cancel()
+        self.reader_tasks = []
         remote_cmd = f"CLASSPATH={DEX_REMOTE} /system/bin/app_process64 /system/bin GamepadDaemon"
         if DEVICE_ID_OVERRIDE:
             remote_cmd += f" {DEVICE_ID_OVERRIDE}"
@@ -424,28 +464,40 @@ class DaemonManager:
         self.mouse_left_pid = None
         self.mouse_close_pid = None
         self.cam_active = False
+        proc_ref = self.proc
         self.reader_tasks = [
-            asyncio.create_task(self._pump_stream(self.proc.stdout, "daemon:out")),
-            asyncio.create_task(self._pump_stream(self.proc.stderr, "daemon:err")),
+            asyncio.create_task(self._pump_stream(proc_ref.stdout, "daemon:out", proc_ref)),
+            asyncio.create_task(self._pump_stream(proc_ref.stderr, "daemon:err", proc_ref)),
         ]
+        self._notify_daemon(True)
         log(f"GamepadDaemon dimulai (pid={self.proc.pid})")
 
-    async def _pump_stream(self, stream: asyncio.StreamReader | None, label: str) -> None:
+    async def _pump_stream(
+        self,
+        stream: asyncio.StreamReader | None,
+        label: str,
+        proc_ref: asyncio.subprocess.Process | None = None,
+    ) -> None:
         if stream is None:
             return
-        while True:
-            line = await stream.readline()
-            if not line:
-                break
-            text = line.decode("utf-8", errors="replace").rstrip()
-            if text:
-                log(f"{label}: {text}")
+        try:
+            while True:
+                line = await stream.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    log(f"{label}: {text}")
+        finally:
+            if label == "daemon:out" and proc_ref is self.proc and not self.stopping:
+                self._notify_daemon(False)
 
     async def send_line(self, line: str) -> None:
         async with self.lock:
             if not self.alive:
                 if self.stopping:
                     return
+                self._notify_daemon(False)
                 now = time.monotonic()
                 if now - self.last_restart < 1.0:
                     return
@@ -455,13 +507,15 @@ class DaemonManager:
                     await self._start_locked()
                 except Exception as exc:
                     log(f"Gagal restart daemon: {exc}")
+                    self._notify_daemon(False)
                     return
             assert self.proc is not None and self.proc.stdin is not None
             try:
                 self.proc.stdin.write(line.encode("ascii"))
-                await self.proc.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+                await asyncio.wait_for(self.proc.stdin.drain(), timeout=0.5)
+            except (BrokenPipeError, ConnectionResetError, OSError, asyncio.TimeoutError) as exc:
                 log(f"Pipe daemon error: {exc}")
+                self._notify_daemon(False)
 
     def _alloc_pointer_id(self) -> int | None:
         for pid in BUTTON_POINTER_POOL:
@@ -548,8 +602,8 @@ class DaemonManager:
                     await self.send_line(f"TU {CAM_POINTER_ID}\n")
 
                 rmag = math.hypot(self.rx, self.ry)
-                if rmag > self.hold_threshold:
-                    base = self.btn_map[self.hold_btn]
+                base = self.btn_map.get(self.hold_btn)
+                if rmag > self.hold_threshold and base is not None:
                     bx = float(base["x"])
                     by = float(base["y"])
 
@@ -652,52 +706,42 @@ class DaemonManager:
             if DEBUG_KEYS:
                 log(f"MACRO {cfg['name']} DONE p{pid}")
 
+    async def _toggle_mouse_pointer(
+        self,
+        attr: str,
+        state: int,
+        x: float,
+        y: float,
+        label: str,
+    ) -> None:
+        current = getattr(self, attr)
+        if state == 1:
+            if current is not None:
+                return
+            pid = self._alloc_pointer_id()
+            if pid is None:
+                return
+            setattr(self, attr, pid)
+            if DEBUG_KEYS:
+                log(f"MOUSE {label} DOWN p{pid} @ ({x:.0f},{y:.0f})")
+            await self.send_line(f"TD {pid} {x:.1f} {y:.1f}\n")
+        else:
+            if current is None:
+                return
+            setattr(self, attr, None)
+            if DEBUG_KEYS:
+                log(f"MOUSE {label} UP p{current}")
+            await self.send_line(f"TU {current}\n")
+            self._free_pointer_id(current)
+
     async def _handle_mouse_button(self, btn_idx: int, state: int) -> None:
-        # A (btn 0) -> click / hold / drag touchscreen at current cursor (mx, my)
         if btn_idx == 0:
-            if state == 1:
-                if self.mouse_left_pid is not None:
-                    return
-                pid = self._alloc_pointer_id()
-                if pid is None:
-                    return
-                self.mouse_left_pid = pid
-                if DEBUG_KEYS:
-                    log(f"MOUSE CLICK DOWN p{pid} @ ({self.mx:.0f},{self.my:.0f})")
-                await self.send_line(f"TD {pid} {self.mx:.1f} {self.my:.1f}\n")
-            else:
-                pid = self.mouse_left_pid
-                if pid is None:
-                    return
-                self.mouse_left_pid = None
-                if DEBUG_KEYS:
-                    log(f"MOUSE CLICK UP p{pid}")
-                await self.send_line(f"TU {pid}\n")
-                self._free_pointer_id(pid)
-        # B (btn 1) -> tap Close/X (START button coord from mapping.json)
+            await self._toggle_mouse_pointer("mouse_left_pid", state, self.mx, self.my, "CLICK")
         elif btn_idx == 1:
             start_info = self.btn_map.get(9)
             cx = float(start_info["x"]) if start_info else 1190.0 * self.scale_x
             cy = float(start_info["y"]) if start_info else 44.0 * self.scale_y
-            if state == 1:
-                if self.mouse_close_pid is not None:
-                    return
-                pid = self._alloc_pointer_id()
-                if pid is None:
-                    return
-                self.mouse_close_pid = pid
-                if DEBUG_KEYS:
-                    log(f"MOUSE CLOSE(X) DOWN p{pid} @ ({cx:.0f},{cy:.0f})")
-                await self.send_line(f"TD {pid} {cx:.1f} {cy:.1f}\n")
-            else:
-                pid = self.mouse_close_pid
-                if pid is None:
-                    return
-                self.mouse_close_pid = None
-                if DEBUG_KEYS:
-                    log(f"MOUSE CLOSE(X) UP p{pid}")
-                await self.send_line(f"TU {pid}\n")
-                self._free_pointer_id(pid)
+            await self._toggle_mouse_pointer("mouse_close_pid", state, cx, cy, "CLOSE(X)")
 
     async def handle_button_touch(self, btn_idx: int, state: int) -> None:
         if btn_idx == self.mod_btn:
@@ -822,71 +866,29 @@ class DaemonManager:
                 return
             if state in (0, 1) and code in KEYCODE_TO_BTN:
                 await self.handle_button_touch(KEYCODE_TO_BTN[code], state)
-        elif op == "SX" and len(parts) == 2:
+        elif op in WS_SETTING_OPS and len(parts) == 2:
             try:
-                val = float(parts[1])
+                raw_val = float(parts[1])
             except ValueError:
                 return
-            self.cam_sens_x = round(clamp(val, 2.0, 60.0), 1)
+            key = WS_SETTING_OPS[op]
+            _, lo, hi, decimals, _ = SETTINGS_SPEC[key]
+            val = round(clamp(raw_val, lo, hi), decimals)
+            setattr(self, key, val)
             self._schedule_save_settings()
             if DEBUG_KEYS:
-                log(f"CAM sens_x={self.cam_sens_x:.1f}")
-        elif op == "SY" and len(parts) == 2:
-            try:
-                val = float(parts[1])
-            except ValueError:
-                return
-            self.cam_sens_y = round(clamp(val, 2.0, 60.0), 1)
-            self._schedule_save_settings()
-            if DEBUG_KEYS:
-                log(f"CAM sens_y={self.cam_sens_y:.1f}")
-        elif op == "SC" and len(parts) == 2:
-            try:
-                val = float(parts[1])
-            except ValueError:
-                return
-            self.cam_curve = round(clamp(val, 1.0, 2.5), 2)
-            self._schedule_save_settings()
-            if DEBUG_KEYS:
-                log(f"CAM curve={self.cam_curve:.2f}")
-        elif op == "MS" and len(parts) == 2:
-            try:
-                val = float(parts[1])
-            except ValueError:
-                return
-            self.mouse_speed = round(clamp(val, 2.0, 40.0), 1)
-            self._schedule_save_settings()
-            if DEBUG_KEYS:
-                log(f"MOUSE speed={self.mouse_speed:.1f}")
+                log(f"SETTING {key}={val:.{decimals}f}")
         elif op == "S" and len(parts) == 2:
             # Backward compat alias
             try:
-                val = float(parts[1])
+                raw_val = float(parts[1])
             except ValueError:
                 return
-            self.cam_sens_x = round(clamp(val, 2.0, 60.0), 1)
-            self.cam_sens_y = round(clamp(val * 0.6, 2.0, 60.0), 1)
+            self.cam_sens_x = round(clamp(raw_val, 2.0, 60.0), 1)
+            self.cam_sens_y = round(clamp(raw_val * 0.6, 2.0, 60.0), 1)
             self._schedule_save_settings()
             if DEBUG_KEYS:
                 log(f"CAM sens_x={self.cam_sens_x:.1f} sens_y={self.cam_sens_y:.1f}")
-        elif op == "E" and len(parts) == 2:
-            try:
-                sens = float(parts[1])
-            except ValueError:
-                return
-            self.eye_drag_sensitivity = round(clamp(sens, 1.0, 25.0), 1)
-            self._schedule_save_settings()
-            if DEBUG_KEYS:
-                log(f"EYE drag sensitivity={self.eye_drag_sensitivity:.1f}")
-        elif op == "D" and len(parts) == 2:
-            try:
-                dz = float(parts[1])
-            except ValueError:
-                return
-            self.deadzone = round(clamp(dz, 0.0, 0.30), 2)
-            self._schedule_save_settings()
-            if DEBUG_KEYS:
-                log(f"DEADZONE={self.deadzone:.2f}")
         elif op == "R":
             await self.reset_all()
 
@@ -969,11 +971,18 @@ async def handle_mapping(request: web.Request) -> web.Response:
     return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
 
+async def _safe_ws_send(ws: web.WebSocketResponse, text: str) -> None:
+    if ws.closed:
+        return
+    with contextlib.suppress(ConnectionResetError, RuntimeError):
+        await ws.send_str(text)
+
+
 async def handle_healthz(request: web.Request) -> web.Response:
     state: BridgeState = request.app["state"]
     return web.json_response({
         "ok": True,
-        "mode": "hybrid-v5",
+        "mode": APP_VERSION,
         "profile": state.daemon.profile_name,
         "mouse_mode": state.daemon.mouse_mode,
         "daemon": state.daemon.alive,
@@ -994,16 +1003,22 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
         log("Koneksi WebSocket lama digantikan oleh koneksi baru")
         await state.active_ws.close(code=4000, message=b"Replaced by new client")
 
-    ws = web.WebSocketResponse(heartbeat=15.0, max_msg_size=4096)
+    ws = web.WebSocketResponse(heartbeat=WS_HEARTBEAT_S, max_msg_size=4096)
     await ws.prepare(request)
     state.active_ws = ws
 
     def send_mode(mode_name: str) -> None:
         if state.active_ws is ws and not ws.closed:
-            asyncio.create_task(ws.send_str(f"MODE {mode_name}"))
+            asyncio.create_task(_safe_ws_send(ws, f"MODE {mode_name}"))
+
+    def send_daemon(ok: bool) -> None:
+        if state.active_ws is ws and not ws.closed:
+            asyncio.create_task(_safe_ws_send(ws, "DAEMON ok" if ok else "DAEMON dead"))
 
     state.daemon.on_mode_change = send_mode
-    await ws.send_str("MODE mouse" if state.daemon.mouse_mode else "MODE game")
+    state.daemon.on_daemon_status = send_daemon
+    await _safe_ws_send(ws, "MODE mouse" if state.daemon.mouse_mode else "MODE game")
+    await _safe_ws_send(ws, "DAEMON ok" if state.daemon.alive else "DAEMON dead")
     log(f"WebSocket terhubung dari {request.remote}")
 
     try:
@@ -1018,8 +1033,9 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
         if state.active_ws is ws:
             state.active_ws = None
             state.daemon.on_mode_change = None
-        await state.daemon.reset_all()
-        log("WebSocket terputus -> L-stick=0 & semua sentuhan dilepas (TR)")
+            state.daemon.on_daemon_status = None
+            await state.daemon.reset_all()
+            log("WebSocket terputus -> L-stick=0 & semua sentuhan dilepas (TR)")
     return ws
 
 

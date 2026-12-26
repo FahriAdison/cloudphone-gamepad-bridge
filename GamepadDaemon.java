@@ -24,6 +24,8 @@ public class GamepadDaemon {
 
     private static DatagramSocket cursorSocket;
     private static InetAddress cursorAddr;
+    private static int lastCursorX = Integer.MIN_VALUE;
+    private static int lastCursorY = Integer.MIN_VALUE;
 
     private static final int MOTION_SOURCE =
             InputDevice.SOURCE_JOYSTICK | InputDevice.SOURCE_GAMEPAD;
@@ -252,7 +254,13 @@ public class GamepadDaemon {
         } finally {
             ev.recycle();
         }
-        sendCursorUdp("M " + x + " " + y);
+        int rx = Math.round(x);
+        int ry = Math.round(y);
+        if (rx != lastCursorX || ry != lastCursorY) {
+            lastCursorX = rx;
+            lastCursorY = ry;
+            sendCursorUdp("M " + rx + " " + ry);
+        }
     }
 
     private static void sendKey(int keyCode, int state) throws Exception {
@@ -408,6 +416,7 @@ public class GamepadDaemon {
                     touchUp(id);
                 } catch (Exception ignored) {
                     PT_ACTIVE[id] = false;
+                    activeCount = Math.max(0, activeCount - 1);
                 }
             }
         }
@@ -442,6 +451,8 @@ public class GamepadDaemon {
             }
         }
         touchReset();
+        lastCursorX = Integer.MIN_VALUE;
+        lastCursorY = Integer.MIN_VALUE;
         sendCursorUdp("H");
     }
 
@@ -494,6 +505,8 @@ public class GamepadDaemon {
                     float y = Float.parseFloat(parts[2]);
                     sendMouseHover(x, y);
                 } else if ("MOFF".equals(op)) {
+                    lastCursorX = Integer.MIN_VALUE;
+                    lastCursorY = Integer.MIN_VALUE;
                     sendCursorUdp("H");
                 } else if ("K".equals(op) && parts.length == 3) {
                     int keyCode = Integer.parseInt(parts[1]);
