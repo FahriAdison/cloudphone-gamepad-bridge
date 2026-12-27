@@ -238,7 +238,7 @@ def scale_kbm(kbm: dict, mapping: dict, target_size: tuple[int, int] | None) -> 
         for k, v in cam_def.items():
             cam.setdefault(k, v)
     cam.setdefault("sensitivity", 1.0)
-    cam.setdefault("idle_release_ms", 80)
+    cam.setdefault("idle_release_ms", 300)
 
     cursor = scaled.get("cursor")
     if not isinstance(cursor, dict):
@@ -356,6 +356,52 @@ def step_camera_drag(
 
     cmds.append(f"TM {CAM_POINTER_ID} {next_x:.1f} {next_y:.1f}\n")
     return next_x, next_y, True, cmds
+
+
+def build_pinch_frames(
+    cx: float,
+    cy: float,
+    delta: float,
+    res_w: float,
+    res_h: float,
+    scale: float = 1.0,
+    steps: int = 6,
+) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Compute symmetric 2-finger pinch-to-zoom trajectory frames.
+
+    delta > 0 (scroll up)  -> zoom in  (pinch out: narrow -> wide)
+    delta < 0 (scroll down) -> zoom out (pinch in:  wide -> narrow)
+    """
+    if not math.isfinite(delta) or delta == 0.0:
+        return []
+    s = max(0.5, scale)
+    steps = max(2, steps)
+    r_min = 42.0 * s
+    span = clamp(abs(delta) * 95.0, 75.0, 170.0) * s
+    r_max = r_min + span
+    margin = max(r_min + 10.0 * s, min(res_w, res_h) * 0.14)
+    scx = clamp(cx, margin, max(margin, res_w - margin))
+    scy = clamp(cy, margin, max(margin, res_h - margin))
+
+    # Diagonal 45-degree axis stays well clear of top/bottom system bars
+    max_r_avail = min(scx - 10.0 * s, res_w - scx - 10.0 * s, scy - 10.0 * s, res_h - scy - 10.0 * s) / 0.70710678
+    if max_r_avail > r_min + 10.0 * s:
+        r_max = min(r_max, max_r_avail)
+    else:
+        r_max = r_min + 30.0 * s
+
+    r_start, r_end = (r_min, r_max) if delta > 0 else (r_max, r_min)
+    diag = 0.70710678
+    frames: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for i in range(steps + 1):
+        t = i / steps
+        r = r_start + (r_end - r_start) * t
+        ox = r * diag
+        oy = r * diag
+        p1 = (clamp(scx - ox, 4.0, res_w - 4.0), clamp(scy - oy, 4.0, res_h - 4.0))
+        p2 = (clamp(scx + ox, 4.0, res_w - 4.0), clamp(scy + oy, 4.0, res_h - 4.0))
+        frames.append((p1, p2))
+    return frames
 
 
 def parse_wm_size(output: str) -> tuple[int, int] | None:
@@ -566,6 +612,7 @@ class DaemonManager:
 
         # KBM OTG state
         self.kbm_mode = "camera_lock"
+        self.kbm_hide_remote_cursor = False
         self.kbm_bindings: dict[str, dict] = {}
         self.kbm_cam_cfg: dict = dict(self.cam_cfg)
         self.kbm_cursor_cfg: dict = {}
@@ -575,6 +622,7 @@ class DaemonManager:
         self.kbm_cam_x = float(self.cam_cfg["anchor_x"])
         self.kbm_cam_y = float(self.cam_cfg["anchor_y"])
         self.kbm_cam_last_ts = 0.0
+        self.pinch_task: asyncio.Task | None = None
         self._load_kbm_attrs()
 
         # Stick state
@@ -628,7 +676,7 @@ class DaemonManager:
         cam = self.kbm.get("camera") if isinstance(self.kbm, dict) else None
         self.kbm_cam_cfg = dict(cam) if isinstance(cam, dict) else dict(self.cam_cfg)
         self.kbm_cam_cfg.setdefault("sensitivity", 1.0)
-        self.kbm_cam_cfg.setdefault("idle_release_ms", 80)
+        self.kbm_cam_cfg.setdefault("idle_release_ms", 300)
         cur = self.kbm.get("cursor") if isinstance(self.kbm, dict) else None
         if isinstance(cur, dict):
             self.kbm_cursor_cfg = dict(cur)
@@ -837,6 +885,15 @@ class DaemonManager:
         if self.macro_task is task:
             self.macro_task = None
 
+    async def _cancel_pinch(self) -> None:
+        task = self.pinch_task
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        if self.pinch_task is task:
+            self.pinch_task = None
+
     async def toggle_mouse_mode(self) -> None:
         await self._cancel_macro()
         self.btn_pointers.clear()
@@ -866,16 +923,21 @@ class DaemonManager:
             self._notify_mode()
             self._notify_kbm_mode()
 
-    async def set_kbm_mode(self, mode: str) -> None:
+    async def set_kbm_mode(self, mode: str, hide_remote_cursor: bool | None = None) -> None:
         if mode == "toggle":
             target = "free_cursor" if self.kbm_mode == "camera_lock" else "camera_lock"
         elif mode in ("camera_lock", "free_cursor"):
             target = mode
         else:
             return
+        if hide_remote_cursor is not None:
+            self.kbm_hide_remote_cursor = bool(hide_remote_cursor)
         if target == self.kbm_mode and ((target == "free_cursor") == self.mouse_mode):
+            if target == "free_cursor" and self.kbm_hide_remote_cursor:
+                await self.send_line("MOFF\n")
             return
         await self._cancel_macro()
+        await self._cancel_pinch()
         self.btn_pointers.clear()
         self.combo_pointers.clear()
         self.kbm_key_pointers.clear()
@@ -893,8 +955,12 @@ class DaemonManager:
         if self.mouse_mode:
             self.mx = clamp(self.mx, 0.0, float(self.res_w))
             self.my = clamp(self.my, 0.0, float(self.res_h))
-            await self.send_line(f"{ZERO_AXES_CMD}TR\nMH {self.mx:.1f} {self.my:.1f}\n")
-            log(f"KBM MODE -> FREE_CURSOR ({self.mx:.0f},{self.my:.0f})")
+            cursor_cmd = "MOFF\n" if self.kbm_hide_remote_cursor else f"MH {self.mx:.1f} {self.my:.1f}\n"
+            await self.send_line(f"{ZERO_AXES_CMD}TR\n{cursor_cmd}")
+            log(
+                f"KBM MODE -> FREE_CURSOR ({self.mx:.0f},{self.my:.0f}) "
+                f"[remote_cursor={'hidden' if self.kbm_hide_remote_cursor else 'visible'}]"
+            )
             self._notify_mode()
             self._notify_kbm_mode()
             self._emit_mouse_pos(force=True)
@@ -934,6 +1000,8 @@ class DaemonManager:
             return
         if raw_dx == 0.0 and raw_dy == 0.0:
             return
+        if self.cam_active:
+            self.cam_active = False
         cfg_sens = float(self.kbm_cam_cfg.get("sensitivity", 1.0))
         client_sens = float(msg.get("sens", self.kbm_mouse_sens)) if "sens" in msg else self.kbm_mouse_sens
         if not math.isfinite(client_sens):
@@ -956,28 +1024,35 @@ class DaemonManager:
         if cmds:
             await self.send_line("".join(cmds))
 
+    def _apply_cursor_coords(self, msg: dict) -> bool:
+        """Update (mx, my) from x/y (normalized 0..1 or screen px). Returns True if changed."""
+        if "x" not in msg or "y" not in msg:
+            return False
+        try:
+            tx = float(msg["x"])
+            ty = float(msg["y"])
+        except (TypeError, ValueError):
+            return False
+        if not (math.isfinite(tx) and math.isfinite(ty)):
+            return False
+        if msg.get("normalized", False):
+            tx = clamp(tx, 0.0, 1.0) * float(self.res_w)
+            ty = clamp(ty, 0.0, 1.0) * float(self.res_h)
+        nx = clamp(tx, 0.0, float(self.res_w))
+        ny = clamp(ty, 0.0, float(self.res_h))
+        moved = (nx != self.mx or ny != self.my)
+        self.mx, self.my = nx, ny
+        return moved
+
     async def handle_kbm_cursor(self, msg: dict) -> None:
+        if "hide_remote_cursor" in msg:
+            self.kbm_hide_remote_cursor = bool(msg["hide_remote_cursor"])
         if not self.mouse_mode:
-            await self.set_kbm_mode("free_cursor")
+            await self.set_kbm_mode("free_cursor", hide_remote_cursor=self.kbm_hide_remote_cursor)
         action = str(msg.get("action", "move")).lower()
         if action == "move":
-            moved = False
             if "x" in msg and "y" in msg:
-                try:
-                    tx = float(msg["x"])
-                    ty = float(msg["y"])
-                except (TypeError, ValueError):
-                    return
-                if not (math.isfinite(tx) and math.isfinite(ty)):
-                    return
-                # Support normalized 0..1 coordinates or pixel coordinates
-                if 0.0 <= tx <= 1.0 and 0.0 <= ty <= 1.0 and msg.get("normalized", False):
-                    tx *= float(self.res_w)
-                    ty *= float(self.res_h)
-                nx = clamp(tx, 0.0, float(self.res_w))
-                ny = clamp(ty, 0.0, float(self.res_h))
-                moved = (nx != self.mx or ny != self.my)
-                self.mx, self.my = nx, ny
+                moved = self._apply_cursor_coords(msg)
             else:
                 try:
                     rdx = float(msg.get("dx", 0.0))
@@ -993,15 +1068,19 @@ class DaemonManager:
                 moved = (nx != self.mx or ny != self.my)
                 self.mx, self.my = nx, ny
             if moved:
-                cmd = f"MH {self.mx:.1f} {self.my:.1f}\n"
+                cmd = "" if self.kbm_hide_remote_cursor else f"MH {self.mx:.1f} {self.my:.1f}\n"
                 if self.mouse_left_pid is not None:
                     cmd += f"TM {self.mouse_left_pid} {self.mx:.1f} {self.my:.1f}\n"
-                await self.send_line(cmd)
+                if cmd:
+                    await self.send_line(cmd)
                 self._emit_mouse_pos()
         elif action in ("down", "up"):
             state = 1 if action == "down" else 0
             btn = str(msg.get("button", "left")).lower()
+            moved = self._apply_cursor_coords(msg)
             if btn == "left":
+                if state == 0 and moved and self.mouse_left_pid is not None:
+                    await self.send_line(f"TM {self.mouse_left_pid} {self.mx:.1f} {self.my:.1f}\n")
                 await self._toggle_mouse_pointer("mouse_left_pid", state, self.mx, self.my, "CLICK")
             elif btn == "right":
                 cx = float(self.kbm_cursor_cfg.get("close_x", 1190.0 * self.scale_x))
@@ -1010,8 +1089,77 @@ class DaemonManager:
             elif btn == "middle" and state == 1:
                 self.mx = float(self.res_w) * 0.5
                 self.my = float(self.res_h) * 0.5
-                await self.send_line(f"MH {self.mx:.1f} {self.my:.1f}\n")
+                if not self.kbm_hide_remote_cursor:
+                    await self.send_line(f"MH {self.mx:.1f} {self.my:.1f}\n")
                 self._emit_mouse_pos(force=True)
+
+    async def _run_pinch_zoom(self, cx: float, cy: float, delta: float) -> None:
+        p1 = self._alloc_pointer_id()
+        p2 = self._alloc_pointer_id() if p1 is not None else None
+        if p1 is None or p2 is None:
+            if p1 is not None:
+                self._free_pointer_id(p1)
+            log("WARN: pool pointer tidak cukup untuk 2-finger pinch")
+            return
+        frames = build_pinch_frames(
+            cx,
+            cy,
+            delta,
+            float(self.res_w),
+            float(self.res_h),
+            scale=min(self.scale_x, self.scale_y),
+            steps=6,
+        )
+        if not frames:
+            self._free_pointer_id(p1)
+            self._free_pointer_id(p2)
+            return
+        if DEBUG_KEYS:
+            direction = "ZOOM_IN" if delta > 0 else "ZOOM_OUT"
+            log(f"PINCH {direction} p{p1}/p{p2} @ ({cx:.0f},{cy:.0f}) delta={delta:.2f}")
+        try:
+            (x1, y1), (x2, y2) = frames[0]
+            await self.send_line(f"TD {p1} {x1:.1f} {y1:.1f}\nTD {p2} {x2:.1f} {y2:.1f}\n")
+            for (x1, y1), (x2, y2) in frames[1:]:
+                await asyncio.sleep(0.016)
+                await self.send_line(f"TM {p1} {x1:.1f} {y1:.1f}\nTM {p2} {x2:.1f} {y2:.1f}\n")
+            await asyncio.sleep(0.012)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            await self.send_line(f"TU {p1}\nTU {p2}\n")
+            self._free_pointer_id(p1)
+            self._free_pointer_id(p2)
+
+    async def handle_kbm_scroll(self, msg: dict) -> None:
+        try:
+            delta = float(msg.get("delta", 0.0))
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(delta) or delta == 0.0:
+            return
+        if "x" in msg and "y" in msg:
+            try:
+                tx = float(msg["x"])
+                ty = float(msg["y"])
+                if not (math.isfinite(tx) and math.isfinite(ty)):
+                    raise ValueError("non-finite")
+                if msg.get("normalized", False):
+                    cx = clamp(tx, 0.0, 1.0) * float(self.res_w)
+                    cy = clamp(ty, 0.0, 1.0) * float(self.res_h)
+                else:
+                    cx = clamp(tx, 0.0, float(self.res_w))
+                    cy = clamp(ty, 0.0, float(self.res_h))
+            except (TypeError, ValueError):
+                cx = self.mx if self.mouse_mode else float(self.res_w) * 0.5
+                cy = self.my if self.mouse_mode else float(self.res_h) * 0.5
+        elif self.mouse_mode:
+            cx, cy = self.mx, self.my
+        else:
+            cx, cy = float(self.res_w) * 0.5, float(self.res_h) * 0.5
+
+        await self._cancel_pinch()
+        self.pinch_task = asyncio.create_task(self._run_pinch_zoom(cx, cy, delta))
 
     async def handle_kbm_key(self, msg: dict) -> None:
         code = str(msg.get("code", "")).strip()
@@ -1094,10 +1242,16 @@ class DaemonManager:
             await self.handle_kbm_mouse_delta(msg)
         elif mtype == "kbm_cursor":
             await self.handle_kbm_cursor(msg)
+        elif mtype == "kbm_scroll":
+            await self.handle_kbm_scroll(msg)
         elif mtype == "kbm_key":
             await self.handle_kbm_key(msg)
         elif mtype == "kbm_mode":
-            await self.set_kbm_mode(str(msg.get("mode", "toggle")).lower())
+            hide_remote = msg.get("hide_remote_cursor")
+            await self.set_kbm_mode(
+                str(msg.get("mode", "toggle")).lower(),
+                hide_remote_cursor=hide_remote if isinstance(hide_remote, bool) else None,
+            )
         elif mtype == "kbm_sens":
             try:
                 val = float(msg.get("sens", 1.0))
@@ -1153,7 +1307,7 @@ class DaemonManager:
 
             # 0b) Release idle KBM camera drag cleanly after short pause (no stuck touch pointer)
             if self.kbm_cam_active:
-                idle_s = max(0.04, float(self.kbm_cam_cfg.get("idle_release_ms", 80)) / 1000.0)
+                idle_s = max(0.08, float(self.kbm_cam_cfg.get("idle_release_ms", 300)) / 1000.0)
                 if time.monotonic() - self.kbm_cam_last_ts >= idle_s:
                     self.kbm_cam_active = False
                     self.kbm_cam_x = float(self.kbm_cam_cfg["anchor_x"])
@@ -1468,10 +1622,12 @@ class DaemonManager:
 
     async def reset_all(self) -> None:
         await self._cancel_macro()
+        await self._cancel_pinch()
         was_mouse = self.mouse_mode
         was_kbm_cursor = (self.kbm_mode != "camera_lock")
         self.mouse_mode = False
         self.kbm_mode = "camera_lock"
+        self.kbm_hide_remote_cursor = False
         self.mouse_left_pid = None
         self.mouse_close_pid = None
         self.lx = 0.0

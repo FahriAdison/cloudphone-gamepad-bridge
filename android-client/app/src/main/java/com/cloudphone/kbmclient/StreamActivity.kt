@@ -40,6 +40,20 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var hudExpanded = true
     private var surfaceReady = false
     private var activeProfileName = "silver-palace"
+    private val autoFadeDelayMs = 2000L
+
+    private val hideHudRunnable = Runnable {
+        binding.hudPill.animate()
+            .alpha(0f)
+            .setDuration(240L)
+            .withEndAction { binding.hudPill.visibility = View.GONE }
+            .start()
+        binding.tvStreamBanner.animate()
+            .alpha(0f)
+            .setDuration(240L)
+            .withEndAction { binding.tvStreamBanner.visibility = View.GONE }
+            .start()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,11 +84,18 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
         inputController = KbmInputController(
             sendJson = { json -> controlClient?.send(json) },
             onModeUiUpdate = { mode -> runOnUiThread { updateModeUi(mode) } },
+            onLocalCursorUpdate = { nx, ny, visible ->
+                binding.localCursor.updateCursor(nx, ny, visible)
+            },
             initialMouseSens = mouseSens,
         )
+        inputController.start()
 
         setupHud()
         setupPointerCapture()
+        binding.videoSurface.addOnLayoutChangeListener { _, l, t, r, b, _, _, _, _ ->
+            binding.localCursor.setVideoBounds(l.toFloat(), t.toFloat(), (r - l).toFloat(), (b - t).toFloat())
+        }
         binding.videoSurface.holder.addCallback(this)
 
         controlClient = ControlSocketClient(
@@ -142,9 +163,16 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     private fun setupHud() {
         binding.btnProfile.text = activeProfileName
+        binding.hudRevealZone.setOnClickListener {
+            showHudTemporarily()
+        }
+        binding.hudPill.setOnClickListener {
+            showHudTemporarily()
+        }
         binding.tvModeBadge.setOnClickListener {
             hudExpanded = !hudExpanded
             binding.hudDetails.visibility = if (hudExpanded) View.VISIBLE else View.GONE
+            showHudTemporarily()
         }
         binding.btnMute.setOnClickListener {
             val nextMuted = !audioPlayer.isMuted()
@@ -156,18 +184,33 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     if (nextMuted) R.color.accent_amber else R.color.accent_emerald
                 )
             )
+            showHudTemporarily()
             requestCaptureIfFocused()
         }
         binding.btnProfile.setOnClickListener {
+            binding.hudPill.removeCallbacks(hideHudRunnable)
+            binding.hudPill.alpha = 1f
+            binding.hudPill.visibility = View.VISIBLE
             releasePointerCaptureSafe()
             showProfilePicker()
         }
         binding.btnLockPointer.setOnClickListener {
+            showHudTemporarily()
             requestCaptureIfFocused()
         }
         binding.btnExit.setOnClickListener {
             finish()
         }
+        showHudTemporarily()
+    }
+
+    private fun showHudTemporarily() {
+        binding.hudPill.removeCallbacks(hideHudRunnable)
+        binding.hudPill.animate().cancel()
+        binding.tvStreamBanner.animate().cancel()
+        binding.hudPill.alpha = 1f
+        binding.hudPill.visibility = View.VISIBLE
+        binding.hudPill.postDelayed(hideHudRunnable, autoFadeDelayMs)
     }
 
     private fun setupPointerCapture() {
@@ -215,17 +258,14 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
             )
         )
         binding.tvStreamBanner.text = if (isFree) {
-            "FREE CURSOR • LMB Click/Drag • RMB Close X • Alt/~ back to Camera"
+            "FREE CURSOR • LMB Click/Drag • Wheel Zoom • RMB Close X • Alt/~ Camera"
         } else {
-            "CAMERA LOCK • Alt/~ for Free Cursor"
+            "CAMERA LOCK • Wheel Zoom • Alt/~ Free Cursor"
         }
+        binding.tvStreamBanner.animate().cancel()
+        binding.tvStreamBanner.alpha = 1f
         binding.tvStreamBanner.visibility = View.VISIBLE
-        binding.tvStreamBanner.removeCallbacks(hideBannerRunnable)
-        binding.tvStreamBanner.postDelayed(hideBannerRunnable, 2200L)
-    }
-
-    private val hideBannerRunnable = Runnable {
-        binding.tvStreamBanner.visibility = View.GONE
+        showHudTemporarily()
     }
 
     private fun adjustSurfaceAspect(videoWidth: Int, videoHeight: Int) {
@@ -245,6 +285,14 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
             lp.width = (ph * videoRatio).toInt()
         }
         binding.videoSurface.layoutParams = lp
+        binding.videoSurface.post {
+            binding.localCursor.setVideoBounds(
+                binding.videoSurface.left.toFloat(),
+                binding.videoSurface.top.toFloat(),
+                binding.videoSurface.width.toFloat(),
+                binding.videoSurface.height.toFloat(),
+            )
+        }
     }
 
     private fun showProfilePicker() {
@@ -322,6 +370,10 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
             requestCaptureIfFocused()
         } else {
             inputController.releaseAll()
+            binding.hudPill.removeCallbacks(hideHudRunnable)
+            binding.hudPill.animate().cancel()
+            binding.hudPill.alpha = 1f
+            binding.hudPill.visibility = View.VISIBLE
             binding.btnLockPointer.visibility = View.VISIBLE
         }
     }
@@ -372,8 +424,8 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
-        binding.tvStreamBanner.removeCallbacks(hideBannerRunnable)
-        inputController.releaseAll()
+        binding.hudPill.removeCallbacks(hideHudRunnable)
+        inputController.stop()
         videoClient?.release()
         videoClient = null
         audioPlayer.release()

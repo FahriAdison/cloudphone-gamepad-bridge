@@ -18,7 +18,7 @@
     "min_y": 110,
     "max_y": 360,
     "sensitivity": 1.0,
-    "idle_release_ms": 80
+    "idle_release_ms": 300
   },
   "cursor": {
     "close_x": 1200,

@@ -9,6 +9,8 @@ import android.view.MotionEvent
  */
 interface InputController {
     val modeName: String
+    fun start() {}
+    fun stop() {}
     fun handleKeyEvent(event: KeyEvent): Boolean
     fun handleCapturedPointerEvent(event: MotionEvent): Boolean
     fun handleTouchOrHoverEvent(event: MotionEvent): Boolean

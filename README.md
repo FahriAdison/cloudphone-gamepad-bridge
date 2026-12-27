@@ -103,8 +103,10 @@ Aligned with official Silver Palace PC defaults and mapped to verified `1280x720
 | `Space` | Jump / Parry Slot | `(1145, 455)` |
 | `E` | Skill / Ranged | `(895, 455)` |
 | `Q` | Ultimate / Silver-Kinesis | `(895, 610)` |
-| `F` | Execute / Finisher | `(785, 415)` |
+| `F` | Execute / Finisher *(PC default combines Interact/Grapple on `F`)* | `(785, 415)` |
 | `R` | Interact / Pickup / Sit | `(750, 380)` |
+| `T` | Kait Panjat / Grapple Hook (ungu) | `(765, 425)` |
+| `Scroll Wheel` | 2-Finger Pinch-to-Zoom (cursor or screen center) | Pinch gesture |
 | `V` | Mount / Lock-On Slot | `(805, 645)` |
 | `1 / 2 / 3` | Switch Party Slot 1 / 2 / 3 *(3 reserve icons on HUD)* | `(1145, 155 / 235 / 315)` |
 | `M` / `Tab` | Open Map / Minimap | `(185, 115)` |
@@ -221,7 +223,8 @@ adb shell am start-foreground-service -n com.gpbridge.cursor/.CursorService
   - **KBM OTG JSON messages** (fully compatible alongside legacy gamepad commands):
     - `{"type":"kbm_wasd","w":bool,"a":bool,"s":bool,"d":bool}` — normalized 8-direction movement
     - `{"type":"kbm_mouse_delta","dx":float,"dy":float}` — relative camera look with seamless auto-recenter
-    - `{"type":"kbm_cursor","action":"move|down|up","dx":float,"dy":float,"button":"left|right|middle"}` — Free Cursor control
+    - `{"type":"kbm_cursor","action":"move|down|up","x":0..1,"y":0..1,"normalized":true,"button":"left|right|middle","hide_remote_cursor":true}` — Free Cursor control (supports click/hold/drag)
+    - `{"type":"kbm_scroll","delta":float,"x":0..1,"y":0..1,"normalized":true}` — 2-finger pinch-to-zoom (`delta > 0` zoom in, `< 0` zoom out)
     - `{"type":"kbm_key","code":"KeyE","action":"down|up"}` — mapped via `profiles/<profile>/kbm.json`
     - `{"type":"kbm_mode","mode":"camera_lock|free_cursor|toggle"}` — instant mode switch
     - `{"type":"kbm_sens","sens":float}` — runtime mouse sensitivity multiplier

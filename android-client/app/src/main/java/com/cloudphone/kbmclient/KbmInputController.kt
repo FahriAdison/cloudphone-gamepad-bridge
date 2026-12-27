@@ -1,23 +1,42 @@
 package com.cloudphone.kbmclient
 
+import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.pow
+import kotlin.math.sign
 
 /**
  * OTG Keyboard & Mouse controller using View.requestPointerCapture() (API 26+)
- * for seamless 360-degree Camera Lock and Free Cursor mode.
+ * with:
+ *   - 60Hz coalesced relative mouse deltas + subtle smoothing curve for Camera Lock
+ *   - Zero-latency local normalized cursor (0..1 mapped to 16:9 video bounds) for Free Cursor
+ *   - Smooth LMB hold-to-drag in Free Cursor (maps to TOUCH_DOWN/MOVE/UP)
+ *   - Scroll wheel (AXIS_VSCROLL) coalesced into 2-finger pinch-to-zoom events
+ *   - Anti key-repeat & bounce debounce for Alt / ~ mode toggles
  */
 class KbmInputController(
     private val sendJson: (String) -> Unit,
     private val onModeUiUpdate: (String) -> Unit,
+    private val onLocalCursorUpdate: (Float, Float, Boolean) -> Unit,
     initialMouseSens: Float = 1.0f,
 ) : InputController {
 
     companion object {
         const val MODE_CAMERA_LOCK = "camera_lock"
         const val MODE_FREE_CURSOR = "free_cursor"
+
+        private const val FLUSH_INTERVAL_MS = 16L // ~60Hz cadence
+        private const val MODE_TOGGLE_DEBOUNCE_MS = 220L
+        private const val SCROLL_FLUSH_INTERVAL_MS = 96L
+        private const val BASE_VIDEO_W = 1280f
+        private const val BASE_VIDEO_H = 720f
 
         private val KEY_TO_CODE = mapOf(
             KeyEvent.KEYCODE_W to "KeyW",
@@ -28,6 +47,7 @@ class KbmInputController(
             KeyEvent.KEYCODE_Q to "KeyQ",
             KeyEvent.KEYCODE_R to "KeyR",
             KeyEvent.KEYCODE_F to "KeyF",
+            KeyEvent.KEYCODE_T to "KeyT",
             KeyEvent.KEYCODE_V to "KeyV",
             KeyEvent.KEYCODE_M to "KeyM",
             KeyEvent.KEYCODE_G to "KeyG",
@@ -55,12 +75,48 @@ class KbmInputController(
     private var wasdD = false
 
     private val pressedKeys = mutableSetOf<String>()
+    private val heldToggleKeys = mutableSetOf<Int>()
+    private var lastModeToggleMs = 0L
+
     private var lastButtonState = 0
+    private var freeLmbDown = false
     private var lastHoverX = Float.NaN
     private var lastHoverY = Float.NaN
 
+    // Normalized cursor position mapped onto the active 16:9 video frame (0..1)
+    private var cursorNormX = 0.5f
+    private var cursorNormY = 0.5f
+
+    // 60Hz coalesced accumulators
+    private val deltaLock = Any()
+    private var pendingCamDx = 0f
+    private var pendingCamDy = 0f
+    private var cursorDirty = false
+    private var pendingScrollDelta = 0f
+    private var lastScrollSentMs = 0L
+
+    private val scheduler = Executors.newSingleThreadScheduledExecutor()
+    private var flushTask: ScheduledFuture<*>? = null
+
     override val modeName: String
         get() = currentMode
+
+    override fun start() {
+        if (flushTask != null && flushTask?.isCancelled == false) return
+        flushTask = scheduler.scheduleAtFixedRate(
+            { flushCoalescedEvents() },
+            FLUSH_INTERVAL_MS,
+            FLUSH_INTERVAL_MS,
+            TimeUnit.MILLISECONDS,
+        )
+    }
+
+    override fun stop() {
+        flushTask?.cancel(false)
+        flushTask = null
+        releaseAll()
+        scheduler.shutdownNow()
+    }
 
     override fun setMouseSensitivity(sensitivity: Float) {
         mouseSensitivity = sensitivity.coerceIn(0.2f, 3.0f)
@@ -74,26 +130,126 @@ class KbmInputController(
 
     override fun syncRemoteMode(mode: String) {
         if (mode == MODE_CAMERA_LOCK || mode == MODE_FREE_CURSOR) {
+            if (mode == currentMode) return
             currentMode = mode
+            synchronized(deltaLock) {
+                pendingCamDx = 0f
+                pendingCamDy = 0f
+                cursorDirty = false
+            }
+            onLocalCursorUpdate(cursorNormX, cursorNormY, mode == MODE_FREE_CURSOR)
             onModeUiUpdate(mode)
         }
     }
 
     override fun toggleMode() {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastModeToggleMs < MODE_TOGGLE_DEBOUNCE_MS) return
+        lastModeToggleMs = now
+
         releaseKeysOnly()
+        freeLmbDown = false
+        synchronized(deltaLock) {
+            pendingCamDx = 0f
+            pendingCamDy = 0f
+            cursorDirty = false
+        }
         currentMode = if (currentMode == MODE_CAMERA_LOCK) MODE_FREE_CURSOR else MODE_CAMERA_LOCK
+        val isFree = currentMode == MODE_FREE_CURSOR
+        onLocalCursorUpdate(cursorNormX, cursorNormY, isFree)
         sendJson(
             JSONObject()
                 .put("type", "kbm_mode")
                 .put("mode", currentMode)
+                .put("hide_remote_cursor", true)
                 .toString()
         )
+        if (isFree) {
+            sendCursorMoveNow(cursorNormX, cursorNormY)
+        }
         onModeUiUpdate(currentMode)
     }
 
     private fun isMouseSource(source: Int): Boolean {
         return (source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
             (source and InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE
+    }
+
+    private fun smoothCurve(delta: Float): Float {
+        if (delta == 0f) return 0f
+        // Mild exponent for smooth fine-aiming without feeling floaty or sluggish
+        val mag = abs(delta).coerceAtMost(240f)
+        val curved = mag.toDouble().pow(1.06).toFloat()
+        return sign(delta) * curved
+    }
+
+    private fun flushCoalescedEvents() {
+        val camDx: Float
+        val camDy: Float
+        val sendCursor: Boolean
+        val cx: Float
+        val cy: Float
+        val scrollToSend: Float
+        val now = SystemClock.elapsedRealtime()
+
+        synchronized(deltaLock) {
+            camDx = pendingCamDx
+            camDy = pendingCamDy
+            pendingCamDx = 0f
+            pendingCamDy = 0f
+
+            sendCursor = cursorDirty && currentMode == MODE_FREE_CURSOR
+            cursorDirty = false
+            cx = cursorNormX
+            cy = cursorNormY
+
+            if (pendingScrollDelta != 0f && now - lastScrollSentMs >= SCROLL_FLUSH_INTERVAL_MS) {
+                scrollToSend = pendingScrollDelta
+                pendingScrollDelta = 0f
+                lastScrollSentMs = now
+            } else {
+                scrollToSend = 0f
+            }
+        }
+
+        if (currentMode == MODE_CAMERA_LOCK && (camDx != 0f || camDy != 0f)) {
+            sendJson(
+                JSONObject()
+                    .put("type", "kbm_mouse_delta")
+                    .put("dx", smoothCurve(camDx).toDouble())
+                    .put("dy", smoothCurve(camDy).toDouble())
+                    .toString()
+            )
+        }
+        if (sendCursor) {
+            sendCursorMoveNow(cx, cy)
+        }
+        if (scrollToSend != 0f) {
+            val sx = if (currentMode == MODE_FREE_CURSOR) cx else 0.5f
+            val sy = if (currentMode == MODE_FREE_CURSOR) cy else 0.5f
+            sendJson(
+                JSONObject()
+                    .put("type", "kbm_scroll")
+                    .put("delta", scrollToSend.toDouble())
+                    .put("x", sx.toDouble())
+                    .put("y", sy.toDouble())
+                    .put("normalized", true)
+                    .toString()
+            )
+        }
+    }
+
+    private fun sendCursorMoveNow(nx: Float, ny: Float) {
+        sendJson(
+            JSONObject()
+                .put("type", "kbm_cursor")
+                .put("action", "move")
+                .put("x", nx.toDouble())
+                .put("y", ny.toDouble())
+                .put("normalized", true)
+                .put("hide_remote_cursor", true)
+                .toString()
+        )
     }
 
     override fun handleKeyEvent(event: KeyEvent): Boolean {
@@ -110,13 +266,17 @@ class KbmInputController(
         val isUp = event.action == KeyEvent.ACTION_UP
         if (!isDown && !isUp) return false
 
-        // Alt / ~ toggles Camera Lock <-> Free Cursor instantly
+        // Alt / ~ toggles Camera Lock <-> Free Cursor (strict anti key-repeat)
         if (event.keyCode == KeyEvent.KEYCODE_ALT_LEFT ||
             event.keyCode == KeyEvent.KEYCODE_ALT_RIGHT ||
             event.keyCode == KeyEvent.KEYCODE_GRAVE
         ) {
-            if (isDown && event.repeatCount == 0) {
-                toggleMode()
+            if (isDown) {
+                if (event.repeatCount == 0 && heldToggleKeys.add(event.keyCode)) {
+                    toggleMode()
+                }
+            } else {
+                heldToggleKeys.remove(event.keyCode)
             }
             return true
         }
@@ -157,7 +317,7 @@ class KbmInputController(
                 val dx = readRelativeX(event)
                 val dy = readRelativeY(event)
                 if (dx != 0f || dy != 0f) {
-                    emitPointerDelta(dx, dy)
+                    enqueuePointerDelta(dx, dy)
                 }
                 syncButtonBitmask(event.buttonState)
                 return true
@@ -173,7 +333,6 @@ class KbmInputController(
                 return true
             }
             MotionEvent.ACTION_DOWN -> {
-                // Some OTG mice send ACTION_DOWN / ACTION_UP when pointer is captured
                 val btnState = event.buttonState
                 if (btnState != 0) {
                     syncButtonBitmask(btnState)
@@ -192,7 +351,12 @@ class KbmInputController(
                 return true
             }
             MotionEvent.ACTION_SCROLL -> {
-                // Consume scroll wheel cleanly inside capture
+                val vscroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                if (vscroll != 0f) {
+                    synchronized(deltaLock) {
+                        pendingScrollDelta += vscroll
+                    }
+                }
                 return true
             }
         }
@@ -200,7 +364,6 @@ class KbmInputController(
     }
 
     override fun handleTouchOrHoverEvent(event: MotionEvent): Boolean {
-        // Fallback when pointer capture is not active (e.g., Free Cursor hover or uncaptured mouse)
         if (!isMouseSource(event.source)) return false
         when (event.actionMasked) {
             MotionEvent.ACTION_HOVER_MOVE,
@@ -222,7 +385,7 @@ class KbmInputController(
                 lastHoverX = event.x
                 lastHoverY = event.y
                 if (dx != 0f || dy != 0f) {
-                    emitPointerDelta(dx, dy)
+                    enqueuePointerDelta(dx, dy)
                 }
                 syncButtonBitmask(event.buttonState)
                 return true
@@ -235,6 +398,15 @@ class KbmInputController(
             MotionEvent.ACTION_BUTTON_RELEASE -> {
                 handleActionButton(event.actionButton, down = false)
                 lastButtonState = event.buttonState
+                return true
+            }
+            MotionEvent.ACTION_SCROLL -> {
+                val vscroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                if (vscroll != 0f) {
+                    synchronized(deltaLock) {
+                        pendingScrollDelta += vscroll
+                    }
+                }
                 return true
             }
         }
@@ -259,26 +431,26 @@ class KbmInputController(
         }
     }
 
-    private fun emitPointerDelta(rawDx: Float, rawDy: Float) {
+    private fun enqueuePointerDelta(rawDx: Float, rawDy: Float) {
         val dx = rawDx * mouseSensitivity
         val dy = rawDy * mouseSensitivity
         if (currentMode == MODE_FREE_CURSOR) {
-            sendJson(
-                JSONObject()
-                    .put("type", "kbm_cursor")
-                    .put("action", "move")
-                    .put("dx", dx.toDouble())
-                    .put("dy", dy.toDouble())
-                    .toString()
-            )
+            val nx: Float
+            val ny: Float
+            synchronized(deltaLock) {
+                cursorNormX = (cursorNormX + dx / BASE_VIDEO_W).coerceIn(0f, 1f)
+                cursorNormY = (cursorNormY + dy / BASE_VIDEO_H).coerceIn(0f, 1f)
+                nx = cursorNormX
+                ny = cursorNormY
+                cursorDirty = true
+            }
+            // Instant 0ms local arrow update on phone display
+            onLocalCursorUpdate(nx, ny, true)
         } else {
-            sendJson(
-                JSONObject()
-                    .put("type", "kbm_mouse_delta")
-                    .put("dx", dx.toDouble())
-                    .put("dy", dy.toDouble())
-                    .toString()
-            )
+            synchronized(deltaLock) {
+                pendingCamDx += dx
+                pendingCamDy += dy
+            }
         }
     }
 
@@ -322,11 +494,31 @@ class KbmInputController(
                 "MouseMiddle" -> "middle"
                 else -> return
             }
+            val nx: Float
+            val ny: Float
+            synchronized(deltaLock) {
+                cursorDirty = false
+                if (btn == "middle" && action == "down") {
+                    cursorNormX = 0.5f
+                    cursorNormY = 0.5f
+                }
+                nx = cursorNormX
+                ny = cursorNormY
+            }
+            if (btn == "left") {
+                freeLmbDown = (action == "down")
+            } else if (btn == "middle" && action == "down") {
+                onLocalCursorUpdate(nx, ny, true)
+            }
             sendJson(
                 JSONObject()
                     .put("type", "kbm_cursor")
                     .put("action", action)
                     .put("button", btn)
+                    .put("x", nx.toDouble())
+                    .put("y", ny.toDouble())
+                    .put("normalized", true)
+                    .put("hide_remote_cursor", true)
                     .toString()
             )
         } else {
@@ -369,15 +561,24 @@ class KbmInputController(
         for (code in toRelease) {
             sendKey(code, "up")
         }
-        if (lastButtonState != 0) {
-            syncButtonBitmask(0)
+        if (lastButtonState != 0 || freeLmbDown) {
+            freeLmbDown = false
+            lastButtonState = 0
         }
     }
 
     override fun releaseAll() {
         lastHoverX = Float.NaN
         lastHoverY = Float.NaN
+        heldToggleKeys.clear()
+        synchronized(deltaLock) {
+            pendingCamDx = 0f
+            pendingCamDy = 0f
+            cursorDirty = false
+            pendingScrollDelta = 0f
+        }
         releaseKeysOnly()
+        onLocalCursorUpdate(cursorNormX, cursorNormY, false)
         sendJson(JSONObject().put("type", "reset").toString())
     }
 }
