@@ -71,6 +71,48 @@ Play **100% fullscreen in one Chrome tab** without split-screen while keeping ga
 2. **In `index.html`:** Switch video source to **VDO.Ninja (Opsional)**, enter the Stream ID (or full `https://vdo.ninja/...` URL) once, and choose a preset (`Low Latency 5 Mbps, H.264` or `Balanced 2.5 Mbps`). It is persisted server-side in `settings.json` (git-ignored).
 3. **Click `Fullscreen Theater`:** Enters fullscreen landscape with Screen Wake Lock and keeps the iframe `pointer-events: none` so gamepad polling stays locked at 60Hz. Use **Tap Video / Suara** ↔ **Kunci Fokus** in the floating HUD pill to unmute audio if needed.
 
+## Native Android KBM Client (`android-client/`)
+
+Play cloud-phone games using an **OTG USB/Bluetooth Keyboard & Mouse** with zero browser limitations (`minSdk 26`, `targetSdk 35`, Kotlin + Material 3 dark theme, no NDK required):
+
+- **Hardware H.264 Decoder (`VideoDecoderClient.kt`):** Streams multiplexed frames directly from `/video` into Android `MediaCodec` (`video/avc`) rendering straight onto a `SurfaceView` with low-latency mode and strict GOP drop protection.
+- **Native Opus Audio (`OpusAudioPlayer.kt`):** Decodes 48kHz stereo Opus packets via Android `MediaCodec` (`audio/opus`) into a low-latency `AudioTrack` (`USAGE_GAME`) with an inline mute toggle.
+- **True 360° Pointer Capture (`KbmInputController.kt`):** Uses `View.requestPointerCapture()` + `onCapturedPointerEvent()` for infinite mouse look without hitting screen edges, intercepts mouse `KEYCODE_BACK` so right-click never triggers Android Back, and exposes a modular `InputController` interface ready for `GamepadInputController` in v1.1.
+- **Instant Mode Toggle:** Press **`Alt`** or **`~` (Backquote)** anytime to toggle between **`CAMERA LOCK`** and **`FREE CURSOR`** (shows the cloud phone's `CursorOverlay` arrow; LMB clicks/drags, RMB taps Close `X`).
+
+### Download APK from GitHub Actions
+
+1. Open the repository's **Actions** tab: `https://github.com/FahriAdison/cloudphone-gamepad-bridge/actions/workflows/build-android-client.yml`
+2. Click the latest green **Build Android KBM Client APK** run.
+3. Download **`cloudphone-kbm-client-debug.apk`** under **Artifacts**, unzip if needed, and install on your Android phone (`minSdk 26+`).
+4. Open **Cloudphone KBM**, paste your active server URL (`https://xxxx.trycloudflare.com/?token=XXXXXX`), adjust mouse sensitivity, pick a profile, and tap **Connect & Play**.
+
+### Default KBM Keybinds — Silver Palace (`profiles/silver-palace/kbm.json`)
+
+Aligned with official Silver Palace PC defaults and mapped to verified `1280x720` Android HUD coordinates (auto-scaled to your cloud phone resolution):
+
+| Key / Mouse | Action | Baseline `(x, y)` |
+|---|---|---|
+| `W / A / S / D` | Move (8-direction normalized L-Stick) | Native `SOURCE_JOYSTICK` |
+| **Mouse Move** | 360° Camera Look (`CAMERA LOCK`) / Move Cursor (`FREE CURSOR`) | Safe camera box / `CursorOverlay` |
+| **`Alt` / `~`** | Toggle **`CAMERA LOCK` ↔ `FREE CURSOR`** | — |
+| `Left Click (LMB)` | Basic Attack / Mata Inspect (`Click/Drag` in Free Cursor) | `(1018, 540)` |
+| `Right Click (RMB)` | Parry / Deflect (`Close X` in Free Cursor) | `(1145, 455)` |
+| `Middle Click (MMB)` | Lock-On Target (`Recenter cursor` in Free Cursor) | `(805, 645)` |
+| `Shift` | Dodge / Dash | `(1145, 610)` |
+| `Space` | Jump / Parry Slot | `(1145, 455)` |
+| `E` | Skill / Ranged | `(895, 455)` |
+| `Q` | Ultimate / Silver-Kinesis | `(895, 610)` |
+| `F` | Execute / Finisher | `(785, 415)` |
+| `R` | Interact / Pickup / Sit | `(750, 380)` |
+| `V` | Mount / Lock-On Slot | `(805, 645)` |
+| `1 / 2 / 3` | Switch Party Slot 1 / 2 / 3 *(3 reserve icons on HUD)* | `(1145, 155 / 235 / 315)` |
+| `M` / `Tab` | Open Map / Minimap | `(185, 115)` |
+| `Esc` | Main Menu / Close `X` | `(1190, 44)` |
+| `G` | Werewolf Inspect Drag Macro | `(1018, 540) → (760, 540)` |
+| `X` | Exit Combat | `(90, 50)` |
+| `Enter` | TAP TO START | `(640, 550)` |
+
 ## Key Features (v5 / Daemon v7)
 
 - **Virtual Mouse Mode (`L2 + R3`)**:
@@ -159,6 +201,7 @@ adb shell am start-foreground-service -n com.gpbridge.cursor/.CursorService
 - `GET /` — mobile controller UI (`index.html`)
 - `GET /healthz` — runtime status (no device serial exposed)
 - `GET /mapping.json` — active scaled profile + persisted `settings`
+- `GET /kbm.json` — active scaled KBM keymap (`profiles/<profile>/kbm.json`) + current `kbm_mode`
 - `GET /profiles?token=<PIN>` — list valid profiles under `profiles/`
 - `POST /switch-profile?token=<PIN>` — body `{"profile": "<name>"}` to live-switch profile
 - `POST /settings/stream?token=<PIN>` — body `{"stream_id": "..."}` to persist VDO.Ninja Stream ID or `https://vdo.ninja/...` URL in `settings.json`
@@ -174,10 +217,20 @@ adb shell am start-foreground-service -n com.gpbridge.cursor/.CursorService
   - `E <val>` — hold-drag sensitivity (`1.0–25.0`)
   - `MS <val>` — virtual mouse cursor speed (`2.0–40.0`)
   - `R` — reset sticks and release all active touch pointers
+  - `PING <ts>` — replies `PONG <ts>` for RTT display
+  - **KBM OTG JSON messages** (fully compatible alongside legacy gamepad commands):
+    - `{"type":"kbm_wasd","w":bool,"a":bool,"s":bool,"d":bool}` — normalized 8-direction movement
+    - `{"type":"kbm_mouse_delta","dx":float,"dy":float}` — relative camera look with seamless auto-recenter
+    - `{"type":"kbm_cursor","action":"move|down|up","dx":float,"dy":float,"button":"left|right|middle"}` — Free Cursor control
+    - `{"type":"kbm_key","code":"KeyE","action":"down|up"}` — mapped via `profiles/<profile>/kbm.json`
+    - `{"type":"kbm_mode","mode":"camera_lock|free_cursor|toggle"}` — instant mode switch
+    - `{"type":"kbm_sens","sens":float}` — runtime mouse sensitivity multiplier
 - Server → Client:
   - `MODE mouse` / `MODE game` — active input mode indicator
+  - `KBM_MODE camera_lock` / `KBM_MODE free_cursor` — active KBM pointer mode
   - `DAEMON ok` / `DAEMON dead` — Android `GamepadDaemon` health status
   - `PROFILE <name>` — active profile changed
   - `POS <screen_x> <screen_y> <base_x> <base_y>` — live Mouse Mode cursor position (throttled)
+  - `PONG <ts>` — RTT echo for `PING <ts>`
 - Daemon Commands (`stdin`): `A`, `K`, `TD`, `TM`, `TU`, `TR`, `MH <x> <y>`, `MOFF`, `R`, `Q`
 - Cursor Overlay UDP (`127.0.0.1:18766`): `M <x> <y>` (show/move arrow), `H` (hide arrow)
