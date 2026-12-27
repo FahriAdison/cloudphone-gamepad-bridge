@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Cloudphone KBM</string>
+    <string name="connect_subtitle">Native OTG Keyboard &amp; Mouse • Hardware H.264 &amp; Opus</string>
+    <string name="server_url_hint">https://xxxx.trycloudflare.com/?token=XXXXXX</string>
+    <string name="label_server_url">Server URL &amp; Token</string>
+    <string name="label_mouse_sens">Mouse Sensitivity</string>
+    <string name="label_video_preset">Video Preset</string>
+    <string name="label_profile">Game Profile</string>
+    <string name="btn_refresh_profiles">Refresh Profiles</string>
+    <string name="btn_connect">Connect &amp; Play</string>
+    <string name="mode_camera_lock">CAMERA LOCK</string>
+    <string name="mode_free_cursor">FREE CURSOR</string>
+    <string name="hint_toggle_mode">Alt / ~ toggles Camera Lock &amp; Free Cursor</string>
+    <string name="btn_mute_on">Audio ON</string>
+    <string name="btn_mute_off">Muted</string>
+    <string name="btn_disconnect">Exit</string>
+    <string name="btn_profile">Profile</string>
+    <string name="btn_release_capture">HUD</string>
+    <string name="btn_lock_pointer">Lock Mouse</string>
+</resources>
