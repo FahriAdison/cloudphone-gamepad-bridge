@@ -1,0 +1,59 @@
+{
+  "profile": "silver-palace",
+  "game": "Silver Palace",
+  "resolution": [1280, 720],
+  "notes": "Mapped to verified Silver Palace Android HUD coordinates (1280x720 baseline) following official PC defaults: WASD move, LMB attack, RMB parry, Shift dodge, Space jump/parry, E skill, Q ultimate, F execute, R interact, MMB lock-on, V mount, 1-3 party swap (3 reserve portrait slots visible on HUD), M/Tab map, Esc menu/close. Toggle Camera Lock / Free Cursor with Alt or Backquote (~).",
+  "wasd": {
+    "up": "KeyW",
+    "down": "KeyS",
+    "left": "KeyA",
+    "right": "KeyD"
+  },
+  "toggle_mode_keys": ["AltLeft", "AltRight", "Backquote"],
+  "camera": {
+    "anchor_x": 850,
+    "anchor_y": 220,
+    "min_x": 560,
+    "max_x": 1060,
+    "min_y": 100,
+    "max_y": 330,
+    "sensitivity": 1.0,
+    "idle_release_ms": 80
+  },
+  "cursor": {
+    "close_x": 1190,
+    "close_y": 44,
+    "sensitivity": 1.0
+  },
+  "bindings": {
+    "MouseLeft": { "action": "tap", "label": "Basic Attack / Mata Inspect", "x": 1018, "y": 540 },
+    "MouseRight": { "action": "tap", "label": "Parry / Deflect", "x": 1145, "y": 455 },
+    "MouseMiddle": { "action": "tap", "label": "Lock-On Target", "x": 805, "y": 645 },
+    "Space": { "action": "tap", "label": "Jump / Parry Slot", "x": 1145, "y": 455 },
+    "ShiftLeft": { "action": "tap", "label": "Dodge / Dash", "x": 1145, "y": 610 },
+    "ShiftRight": { "action": "tap", "label": "Dodge / Dash", "x": 1145, "y": 610 },
+    "KeyE": { "action": "tap", "label": "Skill / Ranged", "x": 895, "y": 455 },
+    "KeyQ": { "action": "tap", "label": "Ultimate / Silver-Kinesis", "x": 895, "y": 610 },
+    "KeyF": { "action": "tap", "label": "Execute / Finisher", "x": 785, "y": 415 },
+    "KeyR": { "action": "tap", "label": "Interact / Pickup / Sit", "x": 750, "y": 380 },
+    "KeyV": { "action": "tap", "label": "Mount / Lock-On Slot", "x": 805, "y": 645 },
+    "Digit1": { "action": "tap", "label": "Party Slot 1", "x": 1145, "y": 155 },
+    "Digit2": { "action": "tap", "label": "Party Slot 2", "x": 1145, "y": 235 },
+    "Digit3": { "action": "tap", "label": "Party Slot 3", "x": 1145, "y": 315 },
+    "KeyM": { "action": "tap", "label": "Open Map / Minimap", "x": 185, "y": 115 },
+    "Tab": { "action": "tap", "label": "Open Map / Minimap", "x": 185, "y": 115 },
+    "Escape": { "action": "tap", "label": "Main Menu / Close X", "x": 1190, "y": 44 },
+    "KeyX": { "action": "tap", "label": "Exit Combat", "x": 90, "y": 50 },
+    "Enter": { "action": "tap", "label": "TAP TO START", "x": 640, "y": 550 },
+    "KeyG": {
+      "action": "macro",
+      "label": "Werewolf Inspect Drag",
+      "from_x": 1018,
+      "from_y": 540,
+      "to_x": 760,
+      "to_y": 540,
+      "drag_ms": 250,
+      "hold_ms": 150
+    }
+  }
+}

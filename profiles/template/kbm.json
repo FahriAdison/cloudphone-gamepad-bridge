@@ -1,0 +1,46 @@
+{
+  "profile": "template",
+  "game": "Generic Action RPG (Template)",
+  "resolution": [1280, 720],
+  "notes": "Starter Keyboard & Mouse (KBM OTG) keymap template. Measure HUD button coordinates at baseline resolution and update x/y values.",
+  "wasd": {
+    "up": "KeyW",
+    "down": "KeyS",
+    "left": "KeyA",
+    "right": "KeyD"
+  },
+  "toggle_mode_keys": ["AltLeft", "AltRight", "Backquote"],
+  "camera": {
+    "anchor_x": 860,
+    "anchor_y": 240,
+    "min_x": 580,
+    "max_x": 1080,
+    "min_y": 110,
+    "max_y": 360,
+    "sensitivity": 1.0,
+    "idle_release_ms": 80
+  },
+  "cursor": {
+    "close_x": 1200,
+    "close_y": 48,
+    "sensitivity": 1.0
+  },
+  "bindings": {
+    "MouseLeft": { "action": "tap", "label": "Basic Attack", "x": 1020, "y": 540 },
+    "MouseRight": { "action": "tap", "label": "Parry / Block", "x": 1140, "y": 460 },
+    "MouseMiddle": { "action": "tap", "label": "Lock-On", "x": 810, "y": 640 },
+    "Space": { "action": "tap", "label": "Jump / Dodge", "x": 1140, "y": 600 },
+    "ShiftLeft": { "action": "tap", "label": "Dash / Sprint", "x": 1140, "y": 600 },
+    "KeyE": { "action": "tap", "label": "Skill", "x": 900, "y": 460 },
+    "KeyQ": { "action": "tap", "label": "Ultimate", "x": 900, "y": 600 },
+    "KeyF": { "action": "tap", "label": "Interact / Finisher", "x": 800, "y": 420 },
+    "KeyR": { "action": "tap", "label": "Secondary Action", "x": 760, "y": 380 },
+    "Digit1": { "action": "tap", "label": "Party 1", "x": 1150, "y": 160 },
+    "Digit2": { "action": "tap", "label": "Party 2", "x": 1150, "y": 240 },
+    "Digit3": { "action": "tap", "label": "Party 3", "x": 1150, "y": 320 },
+    "Digit4": { "action": "tap", "label": "Party 4", "x": 1150, "y": 400 },
+    "Tab": { "action": "tap", "label": "Map", "x": 180, "y": 120 },
+    "KeyM": { "action": "tap", "label": "Map", "x": 180, "y": 120 },
+    "Escape": { "action": "tap", "label": "Menu / Close X", "x": 1200, "y": 48 }
+  }
+}

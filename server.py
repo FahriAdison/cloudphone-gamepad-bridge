@@ -199,6 +199,165 @@ def load_settings(mapping: dict) -> dict:
     return defaults
 
 
+def load_kbm_raw(profile_name: str, mapping_path: Path | None = None) -> dict:
+    """Load profiles/<profile>/kbm.json (or sibling kbm.json for custom GP_MAPPING)."""
+    candidates: list[Path] = []
+    if mapping_path is not None:
+        candidates.append(mapping_path.parent / "kbm.json")
+    if "/" not in profile_name and "\\" not in profile_name and profile_name not in ("", ".", ".."):
+        candidates.append(PROFILES_DIR / profile_name / "kbm.json")
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception as exc:
+                log(f"WARN: gagal baca {cand} ({exc})")
+    return {}
+
+
+def scale_kbm(kbm: dict, mapping: dict, target_size: tuple[int, int] | None) -> dict:
+    """Scale KBM key/camera/cursor coordinates proportionally from baseline to target_size."""
+    if not kbm:
+        return {}
+    scaled = copy.deepcopy(kbm)
+    base_res = scaled.get("resolution") or mapping.get("base_resolution") or mapping.get("resolution") or [1280, 720]
+    if not isinstance(base_res, (list, tuple)) or len(base_res) != 2:
+        base_res = [1280, 720]
+    base_w, base_h = float(base_res[0]), float(base_res[1])
+    if not (math.isfinite(base_w) and math.isfinite(base_h) and base_w > 0 and base_h > 0):
+        base_w, base_h = 1280.0, 720.0
+
+    cam_def = default_camera_cfg(base_w, base_h)
+    cam = scaled.get("camera")
+    if not isinstance(cam, dict):
+        cam = dict(cam_def)
+        scaled["camera"] = cam
+    else:
+        for k, v in cam_def.items():
+            cam.setdefault(k, v)
+    cam.setdefault("sensitivity", 1.0)
+    cam.setdefault("idle_release_ms", 80)
+
+    cursor = scaled.get("cursor")
+    if not isinstance(cursor, dict):
+        start_btn = mapping.get("buttons", {}).get("9", {})
+        cursor = {
+            "close_x": float(start_btn.get("x", 1190.0)),
+            "close_y": float(start_btn.get("y", 44.0)),
+            "sensitivity": 1.0,
+        }
+        scaled["cursor"] = cursor
+    else:
+        cursor.setdefault("close_x", round(base_w * 0.93, 1))
+        cursor.setdefault("close_y", round(base_h * 0.06, 1))
+        cursor.setdefault("sensitivity", 1.0)
+
+    if target_size is None:
+        return scaled
+
+    tgt_w, tgt_h = float(target_size[0]), float(target_size[1])
+    sx = tgt_w / base_w
+    sy = tgt_h / base_h
+    if abs(sx - 1.0) < 1e-4 and abs(sy - 1.0) < 1e-4:
+        return scaled
+
+    scaled["resolution"] = [int(target_size[0]), int(target_size[1])]
+    scaled["base_resolution"] = [int(base_w), int(base_h)]
+
+    for key in ("anchor_x", "min_x", "max_x"):
+        cam[key] = round(float(cam[key]) * sx, 1)
+    for key in ("anchor_y", "min_y", "max_y"):
+        cam[key] = round(float(cam[key]) * sy, 1)
+
+    cursor["close_x"] = round(float(cursor["close_x"]) * sx, 1)
+    cursor["close_y"] = round(float(cursor["close_y"]) * sy, 1)
+
+    bindings = scaled.get("bindings", {})
+    if isinstance(bindings, dict):
+        for info in bindings.values():
+            if not isinstance(info, dict):
+                continue
+            action = info.get("action", "tap")
+            if action == "macro":
+                for k in ("from_x", "to_x"):
+                    if k in info:
+                        info[k] = round(float(info[k]) * sx, 1)
+                for k in ("from_y", "to_y"):
+                    if k in info:
+                        info[k] = round(float(info[k]) * sy, 1)
+            else:
+                if "x" in info:
+                    info["x"] = round(float(info["x"]) * sx, 1)
+                if "y" in info:
+                    info["y"] = round(float(info["y"]) * sy, 1)
+
+    return scaled
+
+
+def wasd_to_axes(w: bool, a: bool, s: bool, d: bool) -> tuple[float, float]:
+    """Convert W/A/S/D booleans into a normalized 8-direction joystick vector (lx, ly)."""
+    dx = (1.0 if d else 0.0) - (1.0 if a else 0.0)
+    dy = (1.0 if s else 0.0) - (1.0 if w else 0.0)
+    if dx == 0.0 and dy == 0.0:
+        return 0.0, 0.0
+    mag = math.hypot(dx, dy)
+    return dx / mag, dy / mag
+
+
+def step_camera_drag(
+    cam_x: float,
+    cam_y: float,
+    dx: float,
+    dy: float,
+    cam_cfg: dict,
+    active: bool,
+) -> tuple[float, float, bool, list[str]]:
+    """Compute next continuous camera drag point with seamless auto-recenter.
+
+    Returns (new_x, new_y, new_active, daemon_cmds).
+    """
+    anchor_x = float(cam_cfg["anchor_x"])
+    anchor_y = float(cam_cfg["anchor_y"])
+    min_x = float(cam_cfg["min_x"])
+    max_x = float(cam_cfg["max_x"])
+    min_y = float(cam_cfg["min_y"])
+    max_y = float(cam_cfg["max_y"])
+
+    if dx == 0.0 and dy == 0.0:
+        return cam_x, cam_y, active, []
+
+    # Clamp single-event spike so one huge mouse jump never overshoots bounds excessively
+    half_w = max(20.0, (max_x - min_x) * 0.45)
+    half_h = max(20.0, (max_y - min_y) * 0.45)
+    step_x = clamp(dx, -half_w, half_w)
+    step_y = clamp(dy, -half_h, half_h)
+
+    cmds: list[str] = []
+    if not active:
+        cx, cy = anchor_x, anchor_y
+        cmds.append(f"TD {CAM_POINTER_ID} {cx:.1f} {cy:.1f}\n")
+        nx = clamp(cx + step_x, min_x, max_x)
+        ny = clamp(cy + step_y, min_y, max_y)
+        cmds.append(f"TM {CAM_POINTER_ID} {nx:.1f} {ny:.1f}\n")
+        return nx, ny, True, cmds
+
+    next_x = cam_x + step_x
+    next_y = cam_y + step_y
+    if next_x < min_x or next_x > max_x or next_y < min_y or next_y > max_y:
+        cx, cy = anchor_x, anchor_y
+        cmds.append(f"TU {CAM_POINTER_ID}\n")
+        cmds.append(f"TD {CAM_POINTER_ID} {cx:.1f} {cy:.1f}\n")
+        nx = clamp(cx + step_x, min_x, max_x)
+        ny = clamp(cy + step_y, min_y, max_y)
+        cmds.append(f"TM {CAM_POINTER_ID} {nx:.1f} {ny:.1f}\n")
+        return nx, ny, True, cmds
+
+    cmds.append(f"TM {CAM_POINTER_ID} {next_x:.1f} {next_y:.1f}\n")
+    return next_x, next_y, True, cmds
+
+
 def parse_wm_size(output: str) -> tuple[int, int] | None:
     override_match = re.search(r"Override size:\s*(\d+)x(\d+)", output)
     physical_match = re.search(r"Physical size:\s*(\d+)x(\d+)", output)
@@ -340,9 +499,11 @@ class DaemonManager:
         scale_x: float = 1.0,
         scale_y: float = 1.0,
         settings: dict | None = None,
+        kbm: dict | None = None,
     ) -> None:
         self.serial = serial
         self.mapping = mapping
+        self.kbm: dict = kbm or {}
         self.profile_name = profile_name
         self.target_size: tuple[int, int] | None = None
         self.scale_x = scale_x
@@ -371,6 +532,7 @@ class DaemonManager:
         self.eye_drag_sensitivity = float(loaded["eye_drag_sensitivity"])
         self.mouse_speed = float(loaded["mouse_speed"])
         self.stream_id = str(loaded.get("stream_id", ""))
+        self.kbm_mouse_sens = 1.0
         self._save_task: asyncio.Task | None = None
 
         self.proc: asyncio.subprocess.Process | None = None
@@ -387,19 +549,33 @@ class DaemonManager:
         self.l2_btn_down = False
         self.l2_axis_down = False
 
-        # Virtual Mouse Mode state (toggle with L2 + R3)
+        # Virtual Mouse Mode state (toggle with L2 + R3 or KBM Alt/~)
         self.mouse_mode = False
         self.mx = float(self.res_w) * 0.5
         self.my = float(self.res_h) * 0.5
         self.mouse_left_pid: int | None = None
         self.mouse_close_pid: int | None = None
         self.on_mode_change: Callable[[str], None] | None = None
+        self.on_kbm_mode_change: Callable[[str], None] | None = None
         self.on_daemon_status: Callable[[bool], None] | None = None
         self.on_profile_change: Callable[[str], None] | None = None
         self.on_mouse_pos: Callable[[int, int, int, int], None] | None = None
         self._last_daemon_ok: bool | None = None
         self._last_pos_sent: tuple[int, int] | None = None
         self._last_pos_emit = 0.0
+
+        # KBM OTG state
+        self.kbm_mode = "camera_lock"
+        self.kbm_bindings: dict[str, dict] = {}
+        self.kbm_cam_cfg: dict = dict(self.cam_cfg)
+        self.kbm_cursor_cfg: dict = {}
+        self.kbm_key_pointers: dict[str, int] = {}
+        self.kbm_wasd = {"w": False, "a": False, "s": False, "d": False}
+        self.kbm_cam_active = False
+        self.kbm_cam_x = float(self.cam_cfg["anchor_x"])
+        self.kbm_cam_y = float(self.cam_cfg["anchor_y"])
+        self.kbm_cam_last_ts = 0.0
+        self._load_kbm_attrs()
 
         # Stick state
         self.lx = 0.0
@@ -444,9 +620,35 @@ class DaemonManager:
             "stream_id": self.stream_id,
         }
 
+    def _load_kbm_attrs(self) -> None:
+        raw_bindings = self.kbm.get("bindings", {}) if isinstance(self.kbm, dict) else {}
+        self.kbm_bindings = {
+            str(code): info for code, info in raw_bindings.items() if isinstance(info, dict)
+        }
+        cam = self.kbm.get("camera") if isinstance(self.kbm, dict) else None
+        self.kbm_cam_cfg = dict(cam) if isinstance(cam, dict) else dict(self.cam_cfg)
+        self.kbm_cam_cfg.setdefault("sensitivity", 1.0)
+        self.kbm_cam_cfg.setdefault("idle_release_ms", 80)
+        cur = self.kbm.get("cursor") if isinstance(self.kbm, dict) else None
+        if isinstance(cur, dict):
+            self.kbm_cursor_cfg = dict(cur)
+        else:
+            start_info = self.btn_map.get(9)
+            self.kbm_cursor_cfg = {
+                "close_x": float(start_info["x"]) if start_info else 1190.0 * self.scale_x,
+                "close_y": float(start_info["y"]) if start_info else 44.0 * self.scale_y,
+                "sensitivity": 1.0,
+            }
+        self.kbm_cam_x = float(self.kbm_cam_cfg["anchor_x"])
+        self.kbm_cam_y = float(self.kbm_cam_cfg["anchor_y"])
+
     def _notify_mode(self) -> None:
         if self.on_mode_change is not None:
             self.on_mode_change("mouse" if self.mouse_mode else "game")
+
+    def _notify_kbm_mode(self) -> None:
+        if self.on_kbm_mode_change is not None:
+            self.on_kbm_mode_change(self.kbm_mode)
 
     def _notify_daemon(self, ok: bool) -> None:
         if self._last_daemon_ok == ok:
@@ -481,10 +683,12 @@ class DaemonManager:
         mapping: dict,
         scale_x: float,
         scale_y: float,
+        kbm: dict | None = None,
     ) -> None:
         await self.reset_all()
         self.profile_name = profile_name
         self.mapping = mapping
+        self.kbm = kbm if kbm is not None else {}
         self.scale_x = scale_x
         self.scale_y = scale_y
         self.res_w, self.res_h = mapping.get("resolution", [1280, 720])
@@ -503,8 +707,9 @@ class DaemonManager:
         self.cam_y = float(self.cam_cfg["anchor_y"])
         self.mx = clamp(self.mx, 0.0, float(self.res_w))
         self.my = clamp(self.my, 0.0, float(self.res_h))
+        self._load_kbm_attrs()
         self._last_pos_sent = None
-        log(f"PROFILE switched -> {profile_name} ({len(self.btn_map)} tombol)")
+        log(f"PROFILE switched -> {profile_name} ({len(self.btn_map)} gamepad, {len(self.kbm_bindings)} kbm)")
         if self.on_profile_change is not None:
             self.on_profile_change(profile_name)
 
@@ -554,10 +759,12 @@ class DaemonManager:
         self.btn_pointers.clear()
         self.combo_pointers.clear()
         self.combo_consumed.clear()
+        self.kbm_key_pointers.clear()
         self.active_pids.clear()
         self.mouse_left_pid = None
         self.mouse_close_pid = None
         self.cam_active = False
+        self.kbm_cam_active = False
         proc_ref = self.proc
         self.reader_tasks = [
             asyncio.create_task(self._pump_stream(proc_ref.stdout, "daemon:out", proc_ref)),
@@ -640,18 +847,270 @@ class DaemonManager:
         self.cam_active = False
 
         self.mouse_mode = not self.mouse_mode
+        self.kbm_mode = "free_cursor" if self.mouse_mode else "camera_lock"
+        self.kbm_key_pointers.clear()
+        self.kbm_cam_active = False
+        self.kbm_wasd = {"w": False, "a": False, "s": False, "d": False}
         if self.mouse_mode:
             self.mx = clamp(self.mx, 0.0, float(self.res_w))
             self.my = clamp(self.my, 0.0, float(self.res_h))
             await self.send_line(f"{ZERO_AXES_CMD}TR\nMH {self.mx:.1f} {self.my:.1f}\n")
             log(f"MODE -> MOUSE ({self.mx:.0f},{self.my:.0f})")
             self._notify_mode()
+            self._notify_kbm_mode()
             self._emit_mouse_pos(force=True)
         else:
             self._last_pos_sent = None
             await self.send_line(f"{ZERO_AXES_CMD}TR\nMOFF\n")
             log("MODE -> GAME [cursor hidden]")
             self._notify_mode()
+            self._notify_kbm_mode()
+
+    async def set_kbm_mode(self, mode: str) -> None:
+        if mode == "toggle":
+            target = "free_cursor" if self.kbm_mode == "camera_lock" else "camera_lock"
+        elif mode in ("camera_lock", "free_cursor"):
+            target = mode
+        else:
+            return
+        if target == self.kbm_mode and ((target == "free_cursor") == self.mouse_mode):
+            return
+        await self._cancel_macro()
+        self.btn_pointers.clear()
+        self.combo_pointers.clear()
+        self.kbm_key_pointers.clear()
+        self.active_pids.clear()
+        self.mouse_left_pid = None
+        self.mouse_close_pid = None
+        self.cam_active = False
+        self.kbm_cam_active = False
+        self.kbm_wasd = {"w": False, "a": False, "s": False, "d": False}
+        self.lx = 0.0
+        self.ly = 0.0
+
+        self.kbm_mode = target
+        self.mouse_mode = (target == "free_cursor")
+        if self.mouse_mode:
+            self.mx = clamp(self.mx, 0.0, float(self.res_w))
+            self.my = clamp(self.my, 0.0, float(self.res_h))
+            await self.send_line(f"{ZERO_AXES_CMD}TR\nMH {self.mx:.1f} {self.my:.1f}\n")
+            log(f"KBM MODE -> FREE_CURSOR ({self.mx:.0f},{self.my:.0f})")
+            self._notify_mode()
+            self._notify_kbm_mode()
+            self._emit_mouse_pos(force=True)
+        else:
+            self._last_pos_sent = None
+            await self.send_line(f"{ZERO_AXES_CMD}TR\nMOFF\n")
+            log("KBM MODE -> CAMERA_LOCK [cursor hidden]")
+            self._notify_mode()
+            self._notify_kbm_mode()
+
+    async def handle_kbm_wasd(self, msg: dict) -> None:
+        for k in ("w", "a", "s", "d"):
+            if k in msg:
+                self.kbm_wasd[k] = bool(msg[k])
+        if self.mouse_mode:
+            self.lx, self.ly = 0.0, 0.0
+            return
+        self.lx, self.ly = wasd_to_axes(
+            self.kbm_wasd["w"],
+            self.kbm_wasd["a"],
+            self.kbm_wasd["s"],
+            self.kbm_wasd["d"],
+        )
+        await self.send_line(
+            f"A {self.lx:.3f} {self.ly:.3f} 0 0 {self.lt:.3f} {self.rt:.3f} 0 0\n"
+        )
+
+    async def handle_kbm_mouse_delta(self, msg: dict) -> None:
+        if self.mouse_mode:
+            return
+        try:
+            raw_dx = float(msg.get("dx", 0.0))
+            raw_dy = float(msg.get("dy", 0.0))
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(raw_dx) and math.isfinite(raw_dy)):
+            return
+        if raw_dx == 0.0 and raw_dy == 0.0:
+            return
+        cfg_sens = float(self.kbm_cam_cfg.get("sensitivity", 1.0))
+        client_sens = float(msg.get("sens", self.kbm_mouse_sens)) if "sens" in msg else self.kbm_mouse_sens
+        if not math.isfinite(client_sens):
+            client_sens = 1.0
+        eff_sens = clamp(cfg_sens * client_sens, 0.1, 8.0)
+        dx = raw_dx * eff_sens * self.scale_x
+        dy = raw_dy * eff_sens * self.scale_y
+        nx, ny, active, cmds = step_camera_drag(
+            self.kbm_cam_x,
+            self.kbm_cam_y,
+            dx,
+            dy,
+            self.kbm_cam_cfg,
+            self.kbm_cam_active,
+        )
+        self.kbm_cam_x = nx
+        self.kbm_cam_y = ny
+        self.kbm_cam_active = active
+        self.kbm_cam_last_ts = time.monotonic()
+        if cmds:
+            await self.send_line("".join(cmds))
+
+    async def handle_kbm_cursor(self, msg: dict) -> None:
+        if not self.mouse_mode:
+            await self.set_kbm_mode("free_cursor")
+        action = str(msg.get("action", "move")).lower()
+        if action == "move":
+            moved = False
+            if "x" in msg and "y" in msg:
+                try:
+                    tx = float(msg["x"])
+                    ty = float(msg["y"])
+                except (TypeError, ValueError):
+                    return
+                if not (math.isfinite(tx) and math.isfinite(ty)):
+                    return
+                # Support normalized 0..1 coordinates or pixel coordinates
+                if 0.0 <= tx <= 1.0 and 0.0 <= ty <= 1.0 and msg.get("normalized", False):
+                    tx *= float(self.res_w)
+                    ty *= float(self.res_h)
+                nx = clamp(tx, 0.0, float(self.res_w))
+                ny = clamp(ty, 0.0, float(self.res_h))
+                moved = (nx != self.mx or ny != self.my)
+                self.mx, self.my = nx, ny
+            else:
+                try:
+                    rdx = float(msg.get("dx", 0.0))
+                    rdy = float(msg.get("dy", 0.0))
+                except (TypeError, ValueError):
+                    return
+                if not (math.isfinite(rdx) and math.isfinite(rdy)):
+                    return
+                cur_sens = float(self.kbm_cursor_cfg.get("sensitivity", 1.0)) * self.kbm_mouse_sens
+                cur_sens = clamp(cur_sens, 0.1, 8.0)
+                nx = clamp(self.mx + rdx * cur_sens * self.scale_x, 0.0, float(self.res_w))
+                ny = clamp(self.my + rdy * cur_sens * self.scale_y, 0.0, float(self.res_h))
+                moved = (nx != self.mx or ny != self.my)
+                self.mx, self.my = nx, ny
+            if moved:
+                cmd = f"MH {self.mx:.1f} {self.my:.1f}\n"
+                if self.mouse_left_pid is not None:
+                    cmd += f"TM {self.mouse_left_pid} {self.mx:.1f} {self.my:.1f}\n"
+                await self.send_line(cmd)
+                self._emit_mouse_pos()
+        elif action in ("down", "up"):
+            state = 1 if action == "down" else 0
+            btn = str(msg.get("button", "left")).lower()
+            if btn == "left":
+                await self._toggle_mouse_pointer("mouse_left_pid", state, self.mx, self.my, "CLICK")
+            elif btn == "right":
+                cx = float(self.kbm_cursor_cfg.get("close_x", 1190.0 * self.scale_x))
+                cy = float(self.kbm_cursor_cfg.get("close_y", 44.0 * self.scale_y))
+                await self._toggle_mouse_pointer("mouse_close_pid", state, cx, cy, "CLOSE(X)")
+            elif btn == "middle" and state == 1:
+                self.mx = float(self.res_w) * 0.5
+                self.my = float(self.res_h) * 0.5
+                await self.send_line(f"MH {self.mx:.1f} {self.my:.1f}\n")
+                self._emit_mouse_pos(force=True)
+
+    async def handle_kbm_key(self, msg: dict) -> None:
+        code = str(msg.get("code", "")).strip()
+        if not code:
+            return
+        raw_action = msg.get("action")
+        if raw_action is not None:
+            is_down = str(raw_action).lower() in ("down", "1", "true", "press")
+        elif "state" in msg:
+            is_down = int(msg["state"]) == 1
+        elif "pressed" in msg:
+            is_down = bool(msg["pressed"])
+        else:
+            return
+
+        # In Free Cursor mode, map mouse clicks to cursor actions and Esc to Close X
+        if self.mouse_mode:
+            if code == "MouseLeft":
+                await self.handle_kbm_cursor({"action": "down" if is_down else "up", "button": "left"})
+                return
+            if code == "MouseRight":
+                await self.handle_kbm_cursor({"action": "down" if is_down else "up", "button": "right"})
+                return
+            if code == "MouseMiddle" and is_down:
+                await self.handle_kbm_cursor({"action": "down", "button": "middle"})
+                return
+            if code == "Escape":
+                await self.handle_kbm_cursor({"action": "down" if is_down else "up", "button": "right"})
+                return
+            return
+
+        info = self.kbm_bindings.get(code)
+        if info is None:
+            return
+        action = str(info.get("action", "tap")).lower()
+        if action == "mouse_mode_toggle":
+            if is_down:
+                await self.set_kbm_mode("toggle")
+            return
+        if action == "macro":
+            if is_down:
+                await self._cancel_macro()
+                macro_cfg = {**info, "name": code}
+                self.macro_task = asyncio.create_task(self._run_werewolf_macro(macro_cfg))
+            return
+
+        if is_down:
+            if code in self.kbm_key_pointers:
+                return
+            pid = self._alloc_pointer_id()
+            if pid is None:
+                log(f"WARN: pool pointer penuh (kbm {code} diabaikan)")
+                return
+            self.kbm_key_pointers[code] = pid
+            x = float(info["x"])
+            y = float(info["y"])
+            if DEBUG_KEYS:
+                log(f"KBM {code}({info.get('label', '')}) DOWN p{pid} @ ({x:.0f},{y:.0f})")
+            await self.send_line(f"TD {pid} {x:.1f} {y:.1f}\n")
+        else:
+            pid = self.kbm_key_pointers.pop(code, None)
+            if pid is None:
+                return
+            if DEBUG_KEYS:
+                log(f"KBM {code}({info.get('label', '')}) UP p{pid}")
+            await self.send_line(f"TU {pid}\n")
+            self._free_pointer_id(pid)
+
+    async def handle_json_message(self, raw: str) -> bool:
+        try:
+            msg = json.loads(raw)
+        except json.JSONDecodeError:
+            return False
+        if not isinstance(msg, dict):
+            return False
+        mtype = str(msg.get("type", "")).strip()
+        if mtype == "kbm_wasd":
+            await self.handle_kbm_wasd(msg)
+        elif mtype == "kbm_mouse_delta":
+            await self.handle_kbm_mouse_delta(msg)
+        elif mtype == "kbm_cursor":
+            await self.handle_kbm_cursor(msg)
+        elif mtype == "kbm_key":
+            await self.handle_kbm_key(msg)
+        elif mtype == "kbm_mode":
+            await self.set_kbm_mode(str(msg.get("mode", "toggle")).lower())
+        elif mtype == "kbm_sens":
+            try:
+                val = float(msg.get("sens", 1.0))
+                self.kbm_mouse_sens = round(clamp(val, 0.1, 8.0), 2)
+                if DEBUG_KEYS:
+                    log(f"KBM mouse_sens={self.kbm_mouse_sens:.2f}")
+            except (TypeError, ValueError):
+                pass
+        elif mtype == "reset":
+            await self.reset_all()
+        else:
+            return False
+        return True
 
     async def _tick_loop(self) -> None:
         anchor_x = float(self.cam_cfg["anchor_x"])
@@ -689,6 +1148,17 @@ class DaemonManager:
                             cmd += f"TM {self.mouse_left_pid} {nx:.1f} {ny:.1f}\n"
                         await self.send_line(cmd)
                         self._emit_mouse_pos()
+                await asyncio.sleep(interval)
+                continue
+
+            # 0b) Release idle KBM camera drag cleanly after short pause (no stuck touch pointer)
+            if self.kbm_cam_active:
+                idle_s = max(0.04, float(self.kbm_cam_cfg.get("idle_release_ms", 80)) / 1000.0)
+                if time.monotonic() - self.kbm_cam_last_ts >= idle_s:
+                    self.kbm_cam_active = False
+                    self.kbm_cam_x = float(self.kbm_cam_cfg["anchor_x"])
+                    self.kbm_cam_y = float(self.kbm_cam_cfg["anchor_y"])
+                    await self.send_line(f"TU {CAM_POINTER_ID}\n")
                 await asyncio.sleep(interval)
                 continue
 
@@ -999,7 +1469,9 @@ class DaemonManager:
     async def reset_all(self) -> None:
         await self._cancel_macro()
         was_mouse = self.mouse_mode
+        was_kbm_cursor = (self.kbm_mode != "camera_lock")
         self.mouse_mode = False
+        self.kbm_mode = "camera_lock"
         self.mouse_left_pid = None
         self.mouse_close_pid = None
         self.lx = 0.0
@@ -1011,15 +1483,24 @@ class DaemonManager:
         self.l2_btn_down = False
         self.l2_axis_down = False
         self.cam_active = False
-        had = list(self.btn_pointers.keys()) + list(self.combo_pointers.keys())
+        self.kbm_cam_active = False
+        self.kbm_wasd = {"w": False, "a": False, "s": False, "d": False}
+        had = (
+            list(self.btn_pointers.keys())
+            + list(self.combo_pointers.keys())
+            + list(self.kbm_key_pointers.keys())
+        )
         self.btn_pointers.clear()
         self.combo_pointers.clear()
         self.combo_consumed.clear()
+        self.kbm_key_pointers.clear()
         self.active_pids.clear()
         await self.send_line(ZERO_AXES_CMD + "TR\nMOFF\n")
         if was_mouse:
             self._notify_mode()
-        if had or was_mouse:
+        if was_kbm_cursor:
+            self._notify_kbm_mode()
+        if had or was_mouse or was_kbm_cursor:
             log(f"Reset dikirim (L-stick=0, TR lepas={had}, MOFF)")
 
     async def stop(self) -> None:
@@ -1527,6 +2008,15 @@ async def handle_mapping(request: web.Request) -> web.Response:
     return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
 
+async def handle_kbm_mapping(request: web.Request) -> web.Response:
+    state: BridgeState = request.app["state"]
+    payload = dict(state.daemon.kbm)
+    payload["profile"] = state.daemon.profile_name
+    payload["resolution"] = state.daemon.mapping.get("resolution", [1280, 720])
+    payload["kbm_mode"] = state.daemon.kbm_mode
+    return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+
 async def _safe_ws_send(ws: web.WebSocketResponse, text: str) -> None:
     if ws.closed:
         return
@@ -1602,7 +2092,7 @@ async def handle_switch_profile(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": "Field 'profile' wajib diisi"}, status=400)
 
     try:
-        prof_name, _, raw_mapping = load_mapping_raw(profile=target.strip(), mapping_override="")
+        prof_name, mapping_path, raw_mapping = load_mapping_raw(profile=target.strip(), mapping_override="")
     except ValueError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
     except FileNotFoundError as exc:
@@ -1614,7 +2104,9 @@ async def handle_switch_profile(request: web.Request) -> web.Response:
     except ValueError as exc:
         return web.json_response({"ok": False, "error": str(exc)}, status=400)
 
-    await state.daemon.apply_profile(prof_name, scaled, sx, sy)
+    raw_kbm = load_kbm_raw(prof_name, mapping_path)
+    scaled_kbm = scale_kbm(raw_kbm, scaled, state.daemon.target_size)
+    await state.daemon.apply_profile(prof_name, scaled, sx, sy, kbm=scaled_kbm)
     return web.json_response({
         "ok": True,
         "profile": prof_name,
@@ -1663,6 +2155,10 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
         if state.active_ws is ws and not ws.closed:
             asyncio.create_task(_safe_ws_send(ws, f"MODE {mode_name}"))
 
+    def send_kbm_mode(kbm_mode: str) -> None:
+        if state.active_ws is ws and not ws.closed:
+            asyncio.create_task(_safe_ws_send(ws, f"KBM_MODE {kbm_mode}"))
+
     def send_daemon(ok: bool) -> None:
         if state.active_ws is ws and not ws.closed:
             asyncio.create_task(_safe_ws_send(ws, "DAEMON ok" if ok else "DAEMON dead"))
@@ -1676,10 +2172,12 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
             asyncio.create_task(_safe_ws_send(ws, f"POS {sx} {sy} {bx} {by}"))
 
     state.daemon.on_mode_change = send_mode
+    state.daemon.on_kbm_mode_change = send_kbm_mode
     state.daemon.on_daemon_status = send_daemon
     state.daemon.on_profile_change = send_profile
     state.daemon.on_mouse_pos = send_mouse_pos
     await _safe_ws_send(ws, "MODE mouse" if state.daemon.mouse_mode else "MODE game")
+    await _safe_ws_send(ws, f"KBM_MODE {state.daemon.kbm_mode}")
     await _safe_ws_send(ws, "DAEMON ok" if state.daemon.alive else "DAEMON dead")
     await _safe_ws_send(ws, f"PROFILE {state.daemon.profile_name}")
     log(f"WebSocket terhubung dari {request.remote}")
@@ -1688,14 +2186,22 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
         async for msg in ws:
             if msg.type == WSMsgType.TEXT:
                 for line in msg.data.splitlines():
-                    if line:
-                        await state.daemon.handle_command(line)
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    if stripped.startswith("{"):
+                        await state.daemon.handle_json_message(stripped)
+                    elif stripped.startswith("PING"):
+                        await _safe_ws_send(ws, "PONG" + stripped[4:])
+                    else:
+                        await state.daemon.handle_command(stripped)
             elif msg.type == WSMsgType.ERROR:
                 log(f"WebSocket error: {ws.exception()}")
     finally:
         if state.active_ws is ws:
             state.active_ws = None
             state.daemon.on_mode_change = None
+            state.daemon.on_kbm_mode_change = None
             state.daemon.on_daemon_status = None
             state.daemon.on_profile_change = None
             state.daemon.on_mouse_pos = None
@@ -1770,6 +2276,8 @@ def main() -> int:
     serial = detect_adb_serial()
     target_size = detect_landscape_size(serial)
     mapping, sx, sy = scale_mapping(raw_mapping, target_size)
+    raw_kbm = load_kbm_raw(profile_name, mapping_path)
+    kbm = scale_kbm(raw_kbm, mapping, target_size)
     settings = load_settings(mapping)
     push_dex(serial)
     ensure_cursor_service(serial)
@@ -1781,6 +2289,7 @@ def main() -> int:
         scale_x=sx,
         scale_y=sy,
         settings=settings,
+        kbm=kbm,
     )
     daemon.target_size = target_size
     video_streamer = ScrcpyVideoStreamer(serial)
@@ -1790,6 +2299,7 @@ def main() -> int:
     app["state"] = state
     app.router.add_get("/", handle_index)
     app.router.add_get("/mapping.json", handle_mapping)
+    app.router.add_get("/kbm.json", handle_kbm_mapping)
     app.router.add_get("/healthz", handle_healthz)
     app.router.add_get("/profiles", handle_profiles)
     app.router.add_post("/switch-profile", handle_switch_profile)
@@ -1803,7 +2313,11 @@ def main() -> int:
     log("Mode       : Hybrid v5 (Console-Grade: Mouse Mode, X/Y Curve, Haptics)")
     log(f"Profil     : {profile_name} ({mapping_path})")
     log(f"Resolusi   : {res[0]}x{res[1]} (scale x={sx:.3f}, y={sy:.3f})")
-    log(f"Mapping    : {len(daemon.btn_map)} tombol + {len(daemon.combo_taps)} tap combo + {len(daemon.combo_macros)} macro")
+    log(
+        f"Mapping    : {len(daemon.btn_map)} tombol gamepad + "
+        f"{len(daemon.combo_taps)} tap combo + {len(daemon.combo_macros)} macro + "
+        f"{len(daemon.kbm_bindings)} KBM"
+    )
     log(
         f"Settings   : dz={daemon.deadzone:.2f} camX={daemon.cam_sens_x:.1f} "
         f"camY={daemon.cam_sens_y:.1f} curve={daemon.cam_curve:.2f} "
