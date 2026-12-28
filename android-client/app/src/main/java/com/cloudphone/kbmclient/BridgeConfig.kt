@@ -15,6 +15,7 @@ data class ProfileEntry(
     val name: String,
     val game: String,
     val active: Boolean,
+    val mode: String = "game",
 ) {
     override fun toString(): String = if (game.isNotBlank() && game != name) "$game ($name)" else name
 }
@@ -26,6 +27,7 @@ data class BridgeConfig(
     val preset: VideoPreset,
     val mouseSensitivity: Float,
     val profile: String,
+    val profileMode: String = "game",
 ) {
     fun profilesUrl(): String = "$httpBaseUrl/profiles?token=${Uri.encode(token)}"
     fun switchProfileUrl(): String = "$httpBaseUrl/switch-profile?token=${Uri.encode(token)}"

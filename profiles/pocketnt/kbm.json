@@ -1,0 +1,12 @@
+{
+  "profile": "pocketnt",
+  "game": "PocketNT (Windows 11 ARM64)",
+  "mode": "desktop_passthrough",
+  "default_kbm_mode": "free_cursor",
+  "resolution": [1280, 720],
+  "notes": "Native desktop passthrough for PocketNT (Windows 11 ARM64). All keyboard events (including WASD, Ctrl/Alt/Shift combos, arrows, Esc, Tab, Backspace, Enter) are injected via SOURCE_KEYBOARD. Mouse moves, left/right/middle clicks, drags, and scroll wheel are injected natively via SOURCE_MOUSE (no touch remap, no pinch-to-zoom).",
+  "cursor": {
+    "sensitivity": 1.0
+  },
+  "bindings": {}
+}

@@ -40,6 +40,7 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var hudExpanded = true
     private var surfaceReady = false
     private var activeProfileName = "silver-palace"
+    private var activeProfileMode = "game"
     private val autoFadeDelayMs = 2000L
 
     private val hideHudRunnable = Runnable {
@@ -70,6 +71,7 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
         val bitrate = intent.getIntExtra(MainActivity.EXTRA_PRESET_BITRATE, 4_500_000)
         val mouseSens = intent.getFloatExtra(MainActivity.EXTRA_MOUSE_SENS, 1.0f)
         activeProfileName = intent.getStringExtra(MainActivity.EXTRA_PROFILE) ?: "silver-palace"
+        activeProfileMode = intent.getStringExtra(MainActivity.EXTRA_PROFILE_MODE) ?: "game"
 
         config = BridgeConfig(
             httpBaseUrl = httpUrl,
@@ -78,6 +80,7 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
             preset = VideoPreset("${maxSize}p", maxSize, fps, bitrate),
             mouseSensitivity = mouseSens,
             profile = activeProfileName,
+            profileMode = activeProfileMode,
         )
 
         audioPlayer = OpusAudioPlayer()
@@ -89,6 +92,7 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
             },
             initialMouseSens = mouseSens,
         )
+        inputController.setDesktopPassthrough(activeProfileMode == "desktop_passthrough")
         inputController.start()
 
         setupHud()
@@ -134,6 +138,15 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
                     }
                 }
 
+                override fun onProfileModeChanged(profileMode: String) {
+                    activeProfileMode = profileMode
+                    val isDesktop = (profileMode == "desktop_passthrough")
+                    runOnUiThread {
+                        inputController.setDesktopPassthrough(isDesktop)
+                        updateModeUi(if (isDesktop) KbmInputController.MODE_FREE_CURSOR else inputController.modeName)
+                    }
+                }
+
                 override fun onDaemonStatus(ok: Boolean) {
                     if (!ok) {
                         runOnUiThread {
@@ -151,7 +164,13 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
             }
         )
         controlClient?.connect()
-        updateModeUi(KbmInputController.MODE_CAMERA_LOCK)
+        updateModeUi(
+            if (activeProfileMode == "desktop_passthrough") {
+                KbmInputController.MODE_FREE_CURSOR
+            } else {
+                KbmInputController.MODE_CAMERA_LOCK
+            }
+        )
     }
 
     private fun enterImmersiveMode() {
@@ -247,6 +266,16 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
     }
 
     private fun updateModeUi(mode: String) {
+        if (activeProfileMode == "desktop_passthrough") {
+            binding.tvModeBadge.text = "DESKTOP"
+            binding.tvModeBadge.setTextColor(ContextCompat.getColor(this, R.color.accent_emerald))
+            binding.tvStreamBanner.text = "POCKETNT DESKTOP • LMB/RMB/Wheel Native • Raw Keyboard (Ctrl/Alt/Shift)"
+            binding.tvStreamBanner.animate().cancel()
+            binding.tvStreamBanner.alpha = 1f
+            binding.tvStreamBanner.visibility = View.VISIBLE
+            showHudTemporarily()
+            return
+        }
         val isFree = mode == KbmInputController.MODE_FREE_CURSOR
         binding.tvModeBadge.text = getString(
             if (isFree) R.string.mode_free_cursor else R.string.mode_camera_lock
@@ -309,7 +338,8 @@ class StreamActivity : AppCompatActivity(), SurfaceHolder.Callback {
                             ProfileEntry(
                                 name = obj.optString("name"),
                                 game = obj.optString("game"),
-                                active = obj.optBoolean("active", false)
+                                active = obj.optBoolean("active", false),
+                                mode = obj.optString("mode", "game"),
                             )
                         )
                     }

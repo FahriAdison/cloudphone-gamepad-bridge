@@ -32,6 +32,7 @@ class MainActivity : AppCompatActivity() {
         const val EXTRA_PRESET_BITRATE = "extra_preset_bitrate"
         const val EXTRA_MOUSE_SENS = "extra_mouse_sens"
         const val EXTRA_PROFILE = "extra_profile"
+        const val EXTRA_PROFILE_MODE = "extra_profile_mode"
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -131,7 +132,8 @@ class MainActivity : AppCompatActivity() {
                                     ProfileEntry(
                                         name = obj.optString("name"),
                                         game = obj.optString("game"),
-                                        active = obj.optBoolean("active", false)
+                                        active = obj.optBoolean("active", false),
+                                        mode = obj.optString("mode", "game"),
                                     )
                                 )
                             }
@@ -175,7 +177,9 @@ class MainActivity : AppCompatActivity() {
         val presetIdx = binding.spinnerPreset.selectedItemPosition.coerceIn(0, BridgeConfig.PRESETS.lastIndex)
         val preset = BridgeConfig.PRESETS[presetIdx]
         val sens = binding.sliderMouseSens.value
-        val selectedProfile = (binding.spinnerProfile.selectedItem as? ProfileEntry)?.name ?: "silver-palace"
+        val selectedEntry = binding.spinnerProfile.selectedItem as? ProfileEntry
+        val selectedProfile = selectedEntry?.name ?: "silver-palace"
+        val selectedMode = selectedEntry?.mode ?: "game"
 
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
             .putString(KEY_SERVER_URL, raw.trim())
@@ -194,6 +198,7 @@ class MainActivity : AppCompatActivity() {
             putExtra(EXTRA_PRESET_BITRATE, preset.bitrate)
             putExtra(EXTRA_MOUSE_SENS, sens)
             putExtra(EXTRA_PROFILE, selectedProfile)
+            putExtra(EXTRA_PROFILE_MODE, selectedMode)
         }
         startActivity(intent)
     }

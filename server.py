@@ -199,6 +199,14 @@ def load_settings(mapping: dict) -> dict:
     return defaults
 
 
+def is_desktop_passthrough_profile(mapping: dict, kbm: dict | None = None) -> bool:
+    if isinstance(mapping, dict) and str(mapping.get("mode", "")).strip().lower() == "desktop_passthrough":
+        return True
+    if isinstance(kbm, dict) and str(kbm.get("mode", "")).strip().lower() == "desktop_passthrough":
+        return True
+    return False
+
+
 def load_kbm_raw(profile_name: str, mapping_path: Path | None = None) -> dict:
     """Load profiles/<profile>/kbm.json (or sibling kbm.json for custom GP_MAPPING)."""
     candidates: list[Path] = []
@@ -611,18 +619,28 @@ class DaemonManager:
         self._last_pos_emit = 0.0
 
         # KBM OTG state
-        self.kbm_mode = "camera_lock"
+        self.desktop_passthrough = is_desktop_passthrough_profile(self.mapping, self.kbm)
+        self.profile_mode = "desktop_passthrough" if self.desktop_passthrough else "game"
+        default_kbm_mode = str(self.kbm.get("default_kbm_mode", "")).strip().lower() if isinstance(self.kbm, dict) else ""
+        if self.desktop_passthrough or default_kbm_mode == "free_cursor":
+            self.kbm_mode = "free_cursor"
+            self.mouse_mode = True
+        else:
+            self.kbm_mode = "camera_lock"
         self.kbm_hide_remote_cursor = False
         self.kbm_bindings: dict[str, dict] = {}
         self.kbm_cam_cfg: dict = dict(self.cam_cfg)
         self.kbm_cursor_cfg: dict = {}
         self.kbm_key_pointers: dict[str, int] = {}
+        self.raw_keys_down: set[int] = set()
+        self.desktop_mouse_buttons: set[int] = set()
         self.kbm_wasd = {"w": False, "a": False, "s": False, "d": False}
         self.kbm_cam_active = False
         self.kbm_cam_x = float(self.cam_cfg["anchor_x"])
         self.kbm_cam_y = float(self.cam_cfg["anchor_y"])
         self.kbm_cam_last_ts = 0.0
         self.pinch_task: asyncio.Task | None = None
+        self.on_profile_mode_change: Callable[[str], None] | None = None
         self._load_kbm_attrs()
 
         # Stick state
@@ -698,6 +716,10 @@ class DaemonManager:
         if self.on_kbm_mode_change is not None:
             self.on_kbm_mode_change(self.kbm_mode)
 
+    def _notify_profile_mode(self) -> None:
+        if self.on_profile_mode_change is not None:
+            self.on_profile_mode_change(self.profile_mode)
+
     def _notify_daemon(self, ok: bool) -> None:
         if self._last_daemon_ok == ok:
             return
@@ -756,10 +778,26 @@ class DaemonManager:
         self.mx = clamp(self.mx, 0.0, float(self.res_w))
         self.my = clamp(self.my, 0.0, float(self.res_h))
         self._load_kbm_attrs()
+        self.desktop_passthrough = is_desktop_passthrough_profile(self.mapping, self.kbm)
+        self.profile_mode = "desktop_passthrough" if self.desktop_passthrough else "game"
+        default_kbm_mode = str(self.kbm.get("default_kbm_mode", "")).strip().lower() if isinstance(self.kbm, dict) else ""
+        if self.desktop_passthrough or default_kbm_mode == "free_cursor":
+            self.kbm_mode = "free_cursor"
+            self.mouse_mode = True
+        else:
+            self.kbm_mode = "camera_lock"
+            self.mouse_mode = False
         self._last_pos_sent = None
-        log(f"PROFILE switched -> {profile_name} ({len(self.btn_map)} gamepad, {len(self.kbm_bindings)} kbm)")
+        log(
+            f"PROFILE switched -> {profile_name} "
+            f"[mode={self.profile_mode}, kbm_mode={self.kbm_mode}] "
+            f"({len(self.btn_map)} gamepad, {len(self.kbm_bindings)} kbm)"
+        )
         if self.on_profile_change is not None:
             self.on_profile_change(profile_name)
+        self._notify_profile_mode()
+        self._notify_kbm_mode()
+        self._notify_mode()
 
     def _schedule_save_settings(self) -> None:
         if self._save_task is not None and not self._save_task.done():
@@ -808,6 +846,8 @@ class DaemonManager:
         self.combo_pointers.clear()
         self.combo_consumed.clear()
         self.kbm_key_pointers.clear()
+        self.raw_keys_down.clear()
+        self.desktop_mouse_buttons.clear()
         self.active_pids.clear()
         self.mouse_left_pid = None
         self.mouse_close_pid = None
@@ -924,14 +964,23 @@ class DaemonManager:
             self._notify_kbm_mode()
 
     async def set_kbm_mode(self, mode: str, hide_remote_cursor: bool | None = None) -> None:
+        if hide_remote_cursor is not None:
+            self.kbm_hide_remote_cursor = bool(hide_remote_cursor)
+        if self.desktop_passthrough:
+            # Desktop passthrough always stays in native free_cursor mouse/keyboard mode
+            self.kbm_mode = "free_cursor"
+            self.mouse_mode = True
+            cursor_cmd = "MOFF\n" if self.kbm_hide_remote_cursor else f"MM {self.mx:.1f} {self.my:.1f} 1\n"
+            await self.send_line(cursor_cmd)
+            self._notify_mode()
+            self._notify_kbm_mode()
+            return
         if mode == "toggle":
             target = "free_cursor" if self.kbm_mode == "camera_lock" else "camera_lock"
         elif mode in ("camera_lock", "free_cursor"):
             target = mode
         else:
             return
-        if hide_remote_cursor is not None:
-            self.kbm_hide_remote_cursor = bool(hide_remote_cursor)
         if target == self.kbm_mode and ((target == "free_cursor") == self.mouse_mode):
             if target == "free_cursor" and self.kbm_hide_remote_cursor:
                 await self.send_line("MOFF\n")
@@ -972,6 +1021,8 @@ class DaemonManager:
             self._notify_kbm_mode()
 
     async def handle_kbm_wasd(self, msg: dict) -> None:
+        if self.desktop_passthrough:
+            return
         for k in ("w", "a", "s", "d"):
             if k in msg:
                 self.kbm_wasd[k] = bool(msg[k])
@@ -989,7 +1040,7 @@ class DaemonManager:
         )
 
     async def handle_kbm_mouse_delta(self, msg: dict) -> None:
-        if self.mouse_mode:
+        if self.desktop_passthrough or self.mouse_mode:
             return
         try:
             raw_dx = float(msg.get("dx", 0.0))
@@ -1050,6 +1101,44 @@ class DaemonManager:
         if not self.mouse_mode:
             await self.set_kbm_mode("free_cursor", hide_remote_cursor=self.kbm_hide_remote_cursor)
         action = str(msg.get("action", "move")).lower()
+        if self.desktop_passthrough:
+            if action == "move":
+                if "x" in msg and "y" in msg:
+                    moved = self._apply_cursor_coords(msg)
+                else:
+                    try:
+                        rdx = float(msg.get("dx", 0.0))
+                        rdy = float(msg.get("dy", 0.0))
+                    except (TypeError, ValueError):
+                        return
+                    if not (math.isfinite(rdx) and math.isfinite(rdy)):
+                        return
+                    cur_sens = float(self.kbm_cursor_cfg.get("sensitivity", 1.0)) * self.kbm_mouse_sens
+                    cur_sens = clamp(cur_sens, 0.1, 8.0)
+                    nx = clamp(self.mx + rdx * cur_sens * self.scale_x, 0.0, float(self.res_w))
+                    ny = clamp(self.my + rdy * cur_sens * self.scale_y, 0.0, float(self.res_h))
+                    moved = (nx != self.mx or ny != self.my)
+                    self.mx, self.my = nx, ny
+                if moved:
+                    show_udp = 0 if self.kbm_hide_remote_cursor else 1
+                    await self.send_line(f"MM {self.mx:.1f} {self.my:.1f} {show_udp}\n")
+                    self._emit_mouse_pos()
+            elif action in ("down", "up"):
+                state = 1 if action == "down" else 0
+                btn = str(msg.get("button", "left")).lower()
+                btn_bit_map = {"left": 1, "right": 2, "middle": 4}
+                btn_bit = btn_bit_map.get(btn)
+                if btn_bit is None:
+                    return
+                self._apply_cursor_coords(msg)
+                if state == 1:
+                    self.desktop_mouse_buttons.add(btn_bit)
+                else:
+                    self.desktop_mouse_buttons.discard(btn_bit)
+                if DEBUG_KEYS:
+                    log(f"DESKTOP MOUSE {btn.upper()} {'DOWN' if state else 'UP'} @ ({self.mx:.0f},{self.my:.0f})")
+                await self.send_line(f"MB {btn_bit} {state} {self.mx:.1f} {self.my:.1f}\n")
+            return
         if action == "move":
             if "x" in msg and "y" in msg:
                 moved = self._apply_cursor_coords(msg)
@@ -1136,7 +1225,15 @@ class DaemonManager:
             delta = float(msg.get("delta", 0.0))
         except (TypeError, ValueError):
             return
-        if not math.isfinite(delta) or delta == 0.0:
+        if not math.isfinite(delta):
+            return
+        try:
+            hdelta = float(msg.get("hdelta", 0.0))
+        except (TypeError, ValueError):
+            hdelta = 0.0
+        if not math.isfinite(hdelta):
+            hdelta = 0.0
+        if delta == 0.0 and hdelta == 0.0:
             return
         if "x" in msg and "y" in msg:
             try:
@@ -1158,10 +1255,51 @@ class DaemonManager:
         else:
             cx, cy = float(self.res_w) * 0.5, float(self.res_h) * 0.5
 
+        if self.desktop_passthrough:
+            self.mx, self.my = cx, cy
+            if DEBUG_KEYS:
+                log(f"DESKTOP SCROLL v={delta:.2f} h={hdelta:.2f} @ ({cx:.0f},{cy:.0f})")
+            await self.send_line(f"MS {delta:.3f} {hdelta:.3f} {cx:.1f} {cy:.1f}\n")
+            return
+        if delta == 0.0:
+            return
         await self._cancel_pinch()
         self.pinch_task = asyncio.create_task(self._run_pinch_zoom(cx, cy, delta))
 
+    async def handle_kbm_raw_key(self, msg: dict) -> None:
+        try:
+            key_code = int(msg.get("keyCode", msg.get("keycode", -1)))
+        except (TypeError, ValueError):
+            return
+        if key_code <= 0 or key_code > 500:
+            return
+        raw_action = msg.get("action")
+        if raw_action is not None:
+            is_down = str(raw_action).lower() in ("down", "1", "true", "press")
+        elif "state" in msg:
+            is_down = int(msg["state"]) == 1
+        else:
+            return
+        try:
+            meta_state = int(msg.get("metaState", msg.get("meta", 0))) & 0x7FFFFFFF
+        except (TypeError, ValueError):
+            meta_state = 0
+        try:
+            repeat = max(0, min(int(msg.get("repeat", 0)), 100))
+        except (TypeError, ValueError):
+            repeat = 0
+
+        if is_down:
+            self.raw_keys_down.add(key_code)
+        else:
+            self.raw_keys_down.discard(key_code)
+        if DEBUG_KEYS:
+            log(f"DESKTOP KEY code={key_code} {'DOWN' if is_down else 'UP'} meta=0x{meta_state:x} rep={repeat}")
+        await self.send_line(f"RK {key_code} {1 if is_down else 0} {meta_state} {repeat}\n")
+
     async def handle_kbm_key(self, msg: dict) -> None:
+        if self.desktop_passthrough:
+            return
         code = str(msg.get("code", "")).strip()
         if not code:
             return
@@ -1246,6 +1384,8 @@ class DaemonManager:
             await self.handle_kbm_scroll(msg)
         elif mtype == "kbm_key":
             await self.handle_kbm_key(msg)
+        elif mtype == "kbm_raw_key":
+            await self.handle_kbm_raw_key(msg)
         elif mtype == "kbm_mode":
             hide_remote = msg.get("hide_remote_cursor")
             await self.set_kbm_mode(
@@ -1625,8 +1765,12 @@ class DaemonManager:
         await self._cancel_pinch()
         was_mouse = self.mouse_mode
         was_kbm_cursor = (self.kbm_mode != "camera_lock")
-        self.mouse_mode = False
-        self.kbm_mode = "camera_lock"
+        if self.desktop_passthrough:
+            self.mouse_mode = True
+            self.kbm_mode = "free_cursor"
+        else:
+            self.mouse_mode = False
+            self.kbm_mode = "camera_lock"
         self.kbm_hide_remote_cursor = False
         self.mouse_left_pid = None
         self.mouse_close_pid = None
@@ -1645,19 +1789,23 @@ class DaemonManager:
             list(self.btn_pointers.keys())
             + list(self.combo_pointers.keys())
             + list(self.kbm_key_pointers.keys())
+            + [f"raw:{k}" for k in self.raw_keys_down]
+            + [f"mb:{b}" for b in self.desktop_mouse_buttons]
         )
         self.btn_pointers.clear()
         self.combo_pointers.clear()
         self.combo_consumed.clear()
         self.kbm_key_pointers.clear()
+        self.raw_keys_down.clear()
+        self.desktop_mouse_buttons.clear()
         self.active_pids.clear()
-        await self.send_line(ZERO_AXES_CMD + "TR\nMOFF\n")
-        if was_mouse:
+        await self.send_line(ZERO_AXES_CMD + "TR\nR\nMOFF\n")
+        if was_mouse and not self.desktop_passthrough:
             self._notify_mode()
-        if was_kbm_cursor:
+        if was_kbm_cursor and not self.desktop_passthrough:
             self._notify_kbm_mode()
-        if had or was_mouse or was_kbm_cursor:
-            log(f"Reset dikirim (L-stick=0, TR lepas={had}, MOFF)")
+        if had or (was_mouse and not self.desktop_passthrough) or (was_kbm_cursor and not self.desktop_passthrough):
+            log(f"Reset dikirim (L-stick=0, TR/R lepas={had}, MOFF)")
 
     async def stop(self) -> None:
         self.stopping = True
@@ -2160,6 +2308,7 @@ async def handle_mapping(request: web.Request) -> web.Response:
     state: BridgeState = request.app["state"]
     payload = dict(state.daemon.mapping)
     payload["profile"] = state.daemon.profile_name
+    payload["mode"] = state.daemon.profile_mode
     payload["settings"] = state.daemon.current_settings()
     return web.json_response(payload, headers={"Cache-Control": "no-store"})
 
@@ -2168,6 +2317,7 @@ async def handle_kbm_mapping(request: web.Request) -> web.Response:
     state: BridgeState = request.app["state"]
     payload = dict(state.daemon.kbm)
     payload["profile"] = state.daemon.profile_name
+    payload["mode"] = state.daemon.profile_mode
     payload["resolution"] = state.daemon.mapping.get("resolution", [1280, 720])
     payload["kbm_mode"] = state.daemon.kbm_mode
     return web.json_response(payload, headers={"Cache-Control": "no-store"})
@@ -2189,6 +2339,7 @@ async def handle_healthz(request: web.Request) -> web.Response:
         "ok": True,
         "mode": APP_VERSION,
         "profile": state.daemon.profile_name,
+        "profile_mode": state.daemon.profile_mode,
         "mouse_mode": state.daemon.mouse_mode,
         "daemon": state.daemon.alive,
         "video_streaming": bool(state.video and state.video.active),
@@ -2209,17 +2360,20 @@ def list_profiles_metadata(active_name: str) -> list[dict]:
         path = PROFILES_DIR / name / "mapping.json"
         game = name
         genre = ""
+        mode = "game"
         try:
             meta = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(meta, dict):
                 game = str(meta.get("game") or name)
                 genre = str(meta.get("genre") or "")
+                mode = "desktop_passthrough" if str(meta.get("mode", "")).strip().lower() == "desktop_passthrough" else "game"
         except Exception:
             continue
         items.append({
             "name": name,
             "game": game,
             "genre": genre,
+            "mode": mode,
             "active": name == active_name,
         })
     return items
@@ -2266,6 +2420,8 @@ async def handle_switch_profile(request: web.Request) -> web.Response:
     return web.json_response({
         "ok": True,
         "profile": prof_name,
+        "mode": state.daemon.profile_mode,
+        "kbm_mode": state.daemon.kbm_mode,
         "game": scaled.get("game", prof_name),
         "resolution": scaled.get("resolution", [1280, 720]),
     }, headers={"Cache-Control": "no-store"})
@@ -2323,6 +2479,10 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
         if state.active_ws is ws and not ws.closed:
             asyncio.create_task(_safe_ws_send(ws, f"PROFILE {prof_name}"))
 
+    def send_profile_mode(prof_mode: str) -> None:
+        if state.active_ws is ws and not ws.closed:
+            asyncio.create_task(_safe_ws_send(ws, f"PROFILE_MODE {prof_mode}"))
+
     def send_mouse_pos(sx: int, sy: int, bx: int, by: int) -> None:
         if state.active_ws is ws and not ws.closed:
             asyncio.create_task(_safe_ws_send(ws, f"POS {sx} {sy} {bx} {by}"))
@@ -2331,11 +2491,13 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
     state.daemon.on_kbm_mode_change = send_kbm_mode
     state.daemon.on_daemon_status = send_daemon
     state.daemon.on_profile_change = send_profile
+    state.daemon.on_profile_mode_change = send_profile_mode
     state.daemon.on_mouse_pos = send_mouse_pos
     await _safe_ws_send(ws, "MODE mouse" if state.daemon.mouse_mode else "MODE game")
     await _safe_ws_send(ws, f"KBM_MODE {state.daemon.kbm_mode}")
     await _safe_ws_send(ws, "DAEMON ok" if state.daemon.alive else "DAEMON dead")
     await _safe_ws_send(ws, f"PROFILE {state.daemon.profile_name}")
+    await _safe_ws_send(ws, f"PROFILE_MODE {state.daemon.profile_mode}")
     log(f"WebSocket terhubung dari {request.remote}")
 
     try:
@@ -2360,6 +2522,7 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
             state.daemon.on_kbm_mode_change = None
             state.daemon.on_daemon_status = None
             state.daemon.on_profile_change = None
+            state.daemon.on_profile_mode_change = None
             state.daemon.on_mouse_pos = None
             await state.daemon.reset_all()
             log("WebSocket terputus -> L-stick=0 & semua sentuhan dilepas (TR)")

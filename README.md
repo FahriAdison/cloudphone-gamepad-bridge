@@ -27,6 +27,7 @@ Bluetooth Gamepad
 | Profile | Game / Genre | Status | Details |
 |---|---|---|---|
 | `silver-palace` *(default)* | <img src="profiles/silver-palace/icon.png" width="32" height="32" alt="Silver Palace" /> **Silver Palace** — Action RPG / Open-World | Ready | [profiles/silver-palace/README.md](profiles/silver-palace/README.md) |
+| `pocketnt` | 🖥️ **PocketNT (Windows 11 ARM64)** — Desktop Passthrough (`SOURCE_KEYBOARD` + `SOURCE_MOUSE`) | Ready | [profiles/pocketnt/kbm.json](profiles/pocketnt/kbm.json) |
 | `template` | 🧩 **Generic Action RPG / Open-World** | Starter Template | [profiles/template/mapping.json](profiles/template/mapping.json) |
 
 All profile coordinates are defined against a baseline landscape resolution (`1280x720`) and automatically scaled to the connected device's `wm size` (720p, 1080p, 2K, etc.).

@@ -15,6 +15,7 @@ interface InputController {
     fun handleCapturedPointerEvent(event: MotionEvent): Boolean
     fun handleTouchOrHoverEvent(event: MotionEvent): Boolean
     fun setMouseSensitivity(sensitivity: Float)
+    fun setDesktopPassthrough(enabled: Boolean) {}
     fun syncRemoteMode(mode: String)
     fun toggleMode()
     fun releaseAll()

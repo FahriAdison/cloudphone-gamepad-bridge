@@ -20,6 +20,7 @@ class ControlSocketClient(
         fun onDisconnected(reason: String)
         fun onKbmModeChanged(mode: String)
         fun onProfileChanged(profile: String)
+        fun onProfileModeChanged(profileMode: String) {}
         fun onDaemonStatus(ok: Boolean)
         fun onPingMs(rttMs: Long)
     }
@@ -56,6 +57,8 @@ class ControlSocketClient(
                                 if (mode == "mouse") "free_cursor" else "camera_lock"
                             )
                         }
+                        line.startsWith("PROFILE_MODE ") ->
+                            listener.onProfileModeChanged(line.removePrefix("PROFILE_MODE ").trim())
                         line.startsWith("PROFILE ") ->
                             listener.onProfileChanged(line.removePrefix("PROFILE ").trim())
                         line == "DAEMON ok" -> listener.onDaemonStatus(true)

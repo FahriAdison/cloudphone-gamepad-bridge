@@ -67,6 +67,7 @@ class KbmInputController(
     }
 
     @Volatile private var currentMode: String = MODE_CAMERA_LOCK
+    @Volatile private var desktopPassthrough: Boolean = false
     @Volatile private var mouseSensitivity: Float = initialMouseSens.coerceIn(0.2f, 3.0f)
 
     private var wasdW = false
@@ -75,6 +76,7 @@ class KbmInputController(
     private var wasdD = false
 
     private val pressedKeys = mutableSetOf<String>()
+    private val rawPressedKeys = mutableSetOf<Int>()
     private val heldToggleKeys = mutableSetOf<Int>()
     private var lastModeToggleMs = 0L
 
@@ -93,6 +95,7 @@ class KbmInputController(
     private var pendingCamDy = 0f
     private var cursorDirty = false
     private var pendingScrollDelta = 0f
+    private var pendingHScrollDelta = 0f
     private var lastScrollSentMs = 0L
 
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
@@ -128,7 +131,40 @@ class KbmInputController(
         )
     }
 
+    override fun setDesktopPassthrough(enabled: Boolean) {
+        if (desktopPassthrough == enabled) {
+            if (enabled && currentMode != MODE_FREE_CURSOR) {
+                currentMode = MODE_FREE_CURSOR
+                onLocalCursorUpdate(cursorNormX, cursorNormY, true)
+                onModeUiUpdate(MODE_FREE_CURSOR)
+            }
+            return
+        }
+        releaseKeysOnly()
+        freeLmbDown = false
+        synchronized(deltaLock) {
+            pendingCamDx = 0f
+            pendingCamDy = 0f
+            cursorDirty = false
+            pendingScrollDelta = 0f
+            pendingHScrollDelta = 0f
+        }
+        desktopPassthrough = enabled
+        currentMode = if (enabled) MODE_FREE_CURSOR else MODE_CAMERA_LOCK
+        onLocalCursorUpdate(cursorNormX, cursorNormY, enabled)
+        if (enabled) {
+            sendCursorMoveNow(cursorNormX, cursorNormY)
+        }
+        onModeUiUpdate(currentMode)
+    }
+
     override fun syncRemoteMode(mode: String) {
+        if (desktopPassthrough) {
+            currentMode = MODE_FREE_CURSOR
+            onLocalCursorUpdate(cursorNormX, cursorNormY, true)
+            onModeUiUpdate(MODE_FREE_CURSOR)
+            return
+        }
         if (mode == MODE_CAMERA_LOCK || mode == MODE_FREE_CURSOR) {
             if (mode == currentMode) return
             currentMode = mode
@@ -143,6 +179,11 @@ class KbmInputController(
     }
 
     override fun toggleMode() {
+        if (desktopPassthrough) {
+            // Desktop passthrough always stays in native free_cursor mode
+            onModeUiUpdate(MODE_FREE_CURSOR)
+            return
+        }
         val now = SystemClock.elapsedRealtime()
         if (now - lastModeToggleMs < MODE_TOGGLE_DEBOUNCE_MS) return
         lastModeToggleMs = now
@@ -190,6 +231,7 @@ class KbmInputController(
         val cx: Float
         val cy: Float
         val scrollToSend: Float
+        val hScrollToSend: Float
         val now = SystemClock.elapsedRealtime()
 
         synchronized(deltaLock) {
@@ -203,16 +245,21 @@ class KbmInputController(
             cx = cursorNormX
             cy = cursorNormY
 
-            if (pendingScrollDelta != 0f && now - lastScrollSentMs >= SCROLL_FLUSH_INTERVAL_MS) {
+            val hasScroll = pendingScrollDelta != 0f || pendingHScrollDelta != 0f
+            val scrollInterval = if (desktopPassthrough) 16L else SCROLL_FLUSH_INTERVAL_MS
+            if (hasScroll && now - lastScrollSentMs >= scrollInterval) {
                 scrollToSend = pendingScrollDelta
+                hScrollToSend = pendingHScrollDelta
                 pendingScrollDelta = 0f
+                pendingHScrollDelta = 0f
                 lastScrollSentMs = now
             } else {
                 scrollToSend = 0f
+                hScrollToSend = 0f
             }
         }
 
-        if (currentMode == MODE_CAMERA_LOCK && (camDx != 0f || camDy != 0f)) {
+        if (!desktopPassthrough && currentMode == MODE_CAMERA_LOCK && (camDx != 0f || camDy != 0f)) {
             sendJson(
                 JSONObject()
                     .put("type", "kbm_mouse_delta")
@@ -224,13 +271,14 @@ class KbmInputController(
         if (sendCursor) {
             sendCursorMoveNow(cx, cy)
         }
-        if (scrollToSend != 0f) {
+        if (scrollToSend != 0f || hScrollToSend != 0f) {
             val sx = if (currentMode == MODE_FREE_CURSOR) cx else 0.5f
             val sy = if (currentMode == MODE_FREE_CURSOR) cy else 0.5f
             sendJson(
                 JSONObject()
                     .put("type", "kbm_scroll")
                     .put("delta", scrollToSend.toDouble())
+                    .put("hdelta", hScrollToSend.toDouble())
                     .put("x", sx.toDouble())
                     .put("y", sy.toDouble())
                     .put("normalized", true)
@@ -265,6 +313,34 @@ class KbmInputController(
         val isDown = event.action == KeyEvent.ACTION_DOWN
         val isUp = event.action == KeyEvent.ACTION_UP
         if (!isDown && !isUp) return false
+
+        // Desktop Passthrough (PocketNT / Windows 11): forward ALL raw keys with metaState
+        // (including WASD, Ctrl/Alt/Shift combos, arrows, Backspace, Enter, Tab, Esc, ~)
+        if (desktopPassthrough) {
+            val kc = event.keyCode
+            if (kc == KeyEvent.KEYCODE_VOLUME_UP ||
+                kc == KeyEvent.KEYCODE_VOLUME_DOWN ||
+                kc == KeyEvent.KEYCODE_VOLUME_MUTE ||
+                kc == KeyEvent.KEYCODE_POWER
+            ) {
+                return false
+            }
+            if (isDown) {
+                rawPressedKeys.add(kc)
+            } else {
+                rawPressedKeys.remove(kc)
+            }
+            sendJson(
+                JSONObject()
+                    .put("type", "kbm_raw_key")
+                    .put("keyCode", kc)
+                    .put("action", if (isDown) "down" else "up")
+                    .put("metaState", event.metaState)
+                    .put("repeat", event.repeatCount)
+                    .toString()
+            )
+            return true
+        }
 
         // Alt / ~ toggles Camera Lock <-> Free Cursor (strict anti key-repeat)
         if (event.keyCode == KeyEvent.KEYCODE_ALT_LEFT ||
@@ -352,9 +428,11 @@ class KbmInputController(
             }
             MotionEvent.ACTION_SCROLL -> {
                 val vscroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-                if (vscroll != 0f) {
+                val hscroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                if (vscroll != 0f || hscroll != 0f) {
                     synchronized(deltaLock) {
                         pendingScrollDelta += vscroll
+                        pendingHScrollDelta += hscroll
                     }
                 }
                 return true
@@ -402,9 +480,11 @@ class KbmInputController(
             }
             MotionEvent.ACTION_SCROLL -> {
                 val vscroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-                if (vscroll != 0f) {
+                val hscroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                if (vscroll != 0f || hscroll != 0f) {
                     synchronized(deltaLock) {
                         pendingScrollDelta += vscroll
+                        pendingHScrollDelta += hscroll
                     }
                 }
                 return true
@@ -507,7 +587,7 @@ class KbmInputController(
             }
             if (btn == "left") {
                 freeLmbDown = (action == "down")
-            } else if (btn == "middle" && action == "down") {
+            } else if (btn == "middle" && action == "down" && !desktopPassthrough) {
                 onLocalCursorUpdate(nx, ny, true)
             }
             sendJson(
@@ -561,6 +641,19 @@ class KbmInputController(
         for (code in toRelease) {
             sendKey(code, "up")
         }
+        val rawToRelease = rawPressedKeys.toList()
+        rawPressedKeys.clear()
+        for (kc in rawToRelease) {
+            sendJson(
+                JSONObject()
+                    .put("type", "kbm_raw_key")
+                    .put("keyCode", kc)
+                    .put("action", "up")
+                    .put("metaState", 0)
+                    .put("repeat", 0)
+                    .toString()
+            )
+        }
         if (lastButtonState != 0 || freeLmbDown) {
             freeLmbDown = false
             lastButtonState = 0
@@ -576,9 +669,10 @@ class KbmInputController(
             pendingCamDy = 0f
             cursorDirty = false
             pendingScrollDelta = 0f
+            pendingHScrollDelta = 0f
         }
         releaseKeysOnly()
-        onLocalCursorUpdate(cursorNormX, cursorNormY, false)
+        onLocalCursorUpdate(cursorNormX, cursorNormY, desktopPassthrough)
         sendJson(JSONObject().put("type", "reset").toString())
     }
 }

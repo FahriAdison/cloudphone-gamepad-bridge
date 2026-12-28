@@ -1,0 +1,23 @@
+{
+  "profile": "pocketnt",
+  "game": "PocketNT (Windows 11 ARM64)",
+  "genre": "Desktop Passthrough",
+  "mode": "desktop_passthrough",
+  "resolution": [1280, 720],
+  "camera": {
+    "anchor_x": 640,
+    "anchor_y": 360,
+    "min_x": 64,
+    "max_x": 1216,
+    "min_y": 64,
+    "max_y": 656,
+    "default_sensitivity": 1.0
+  },
+  "buttons": {},
+  "combos": {
+    "modifier_button": 6,
+    "modifier_threshold": 0.35,
+    "taps": {},
+    "macros": {}
+  }
+}
